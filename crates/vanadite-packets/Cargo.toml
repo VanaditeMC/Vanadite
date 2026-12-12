@@ -1,0 +1,17 @@
+[package]
+name = "vanadite-packets"
+description = "Packet definitions for the targeted Minecraft version, encodable and decodable in both directions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+vanadite-data = { version = "0.1.0-dev", path = "../vanadite-data" }
+vanadite-protocol = { version = "0.1.0-dev", path = "../vanadite-protocol" }
