@@ -16,7 +16,8 @@ it is tested (see [COMPATIBILITY.md](COMPATIBILITY.md)).
 
 - [x] Status ping, login (online and offline), compression, configuration phase
 - [x] Joining with an unmodified client: implemented and tested with the simulated client
-- [ ] Verified with the real vanilla client and recorded in COMPATIBILITY.md
+- [x] Joined once with a real 26.4 client (Fabric with performance mods): manual test
+- [ ] Verified with an unmodified vanilla client and covered by a repeatable test
 - [x] World generation (own generator), chunk streaming, movement
 - [x] Breaking and placing blocks, chat, tab list
 - [x] VWF storage with crash-recovery tests; persistence of world and players
