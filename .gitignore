@@ -1,0 +1,13 @@
+/target/
+/data/generated/
+/.mcdata/
+node_modules/
+.idea/
+.vscode/
+
+# Local server runs
+/run/
+world/
+crash-reports/
+vanadite.toml
+!crates/**/vanadite.toml
