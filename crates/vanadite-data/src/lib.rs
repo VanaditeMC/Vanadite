@@ -12,6 +12,7 @@ mod generated {
     include!(concat!(env!("OUT_DIR"), "/generated.rs"));
 }
 
+pub mod gameplay;
 pub use generated::packets;
 pub use generated::{GAME_VERSION, PROTOCOL_VERSION, WORLD_VERSION};
 
@@ -81,6 +82,36 @@ impl BlockState {
         STATE_PROPERTY_REFS[start..start + len]
             .iter()
             .map(|&i| PROPERTY_PAIRS[i as usize])
+    }
+
+    /// Value of one property, e.g. `get("axis")` on a log.
+    pub fn get(self, key: &str) -> Option<&'static str> {
+        self.properties().find(|(k, _)| *k == key).map(|(_, v)| v)
+    }
+
+    /// Whether the state has a property.
+    pub fn has(self, key: &str) -> bool {
+        self.get(key).is_some()
+    }
+
+    /// The same block with one property changed; unchanged if the block has no such property
+    /// or the value is not allowed.
+    pub fn with(self, key: &str, value: &str) -> BlockState {
+        if self.get(key).is_none_or(|v| v == value) {
+            return self;
+        }
+        let block = self.block();
+        let current: Vec<_> = self.properties().collect();
+        (block.first_state..block.first_state + block.state_count)
+            .map(BlockState)
+            .find(|s| {
+                s.properties()
+                    .zip(current.iter())
+                    .all(|((k, v), (ck, cv))| {
+                        k == *ck && if k == key { v == value } else { v == *cv }
+                    })
+            })
+            .unwrap_or(self)
     }
 
     /// Canonical, version-independent text form, e.g. `minecraft:oak_log[axis=y]`.

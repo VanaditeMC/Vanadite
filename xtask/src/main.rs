@@ -180,12 +180,26 @@ fn extract_data(root: &Path) -> Result<()> {
         ensure!(status.success(), "data generator failed with {status}");
     }
 
+    // 3. Block properties the data generator does not report, read from the official jar by our
+    //    own helper (development time only).
+    let properties = cache.join("block-properties.json");
+    if !properties.exists() {
+        check_java(java_major)?;
+        println!("Reading block properties from the server jar ...");
+        block_properties(root, &cache.join("work"), &version, &properties)?;
+    }
+
     // 3. Normalize into the compact file consumed by the vanadite-data build script.
     let out = normalize(&version, &jar, &generated)?;
     let out_dir = root.join("data").join("generated");
     fs::create_dir_all(&out_dir)?;
     let path = out_dir.join("vanadite-data.json");
     fs::write(&path, serde_json::to_vec(&out)?)?;
+    let gameplay = gameplay(&generated, &properties)?;
+    fs::write(
+        out_dir.join("gameplay.json"),
+        serde_json::to_vec(&gameplay)?,
+    )?;
     println!(
         "Wrote {} ({} block states, {} packets)",
         path.display(),
@@ -598,4 +612,137 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Runs `xtask/java/BlockProperties.java` against the server classes that the data generator
+/// unpacked into `work`.
+fn block_properties(root: &Path, work: &Path, version: &str, out: &Path) -> Result<()> {
+    let server = work
+        .join("versions")
+        .join(version)
+        .join(format!("server-{version}.jar"));
+    ensure!(
+        server.exists(),
+        "{} is missing; delete {} and run extract-data again",
+        server.display(),
+        work.parent().unwrap_or(work).join("generated").display()
+    );
+    let mut jars = vec![server];
+    collect_jars(&work.join("libraries"), &mut jars)?;
+    let separator = if cfg!(windows) { ";" } else { ":" };
+    let classpath = jars
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(separator);
+    let status = Command::new("java")
+        .current_dir(work)
+        .arg("-cp")
+        .arg(classpath)
+        .arg(root.join("xtask").join("java").join("BlockProperties.java"))
+        .arg(out)
+        .status()
+        .context("failed to start `java`")?;
+    ensure!(
+        status.success(),
+        "block property helper failed with {status}"
+    );
+    Ok(())
+}
+
+fn collect_jars(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            collect_jars(&path, out)?;
+        } else if path.extension().and_then(|e| e.to_str()) == Some("jar") {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// Component types kept from the item report.
+const ITEM_COMPONENTS: &[&str] = &[
+    "minecraft:tool",
+    "minecraft:food",
+    "minecraft:consumable",
+    "minecraft:max_damage",
+    "minecraft:attribute_modifiers",
+    "minecraft:equippable",
+    "minecraft:weapon",
+    "minecraft:use_remainder",
+    "minecraft:glider",
+];
+
+/// Recipe types Vanadite understands.
+const RECIPE_TYPES: &[&str] = &[
+    "minecraft:crafting_shaped",
+    "minecraft:crafting_shapeless",
+    "minecraft:crafting_transmute",
+    "minecraft:smelting",
+    "minecraft:blasting",
+    "minecraft:smoking",
+    "minecraft:campfire_cooking",
+    "minecraft:stonecutting",
+];
+
+/// Gameplay data: block physics, item components, block loot tables and recipes.
+fn gameplay(generated: &Path, properties: &Path) -> Result<Value> {
+    let mut out = read_json(properties)?;
+    let obj = out.as_object_mut().context("block properties")?;
+
+    let mut items = Map::new();
+    let dir = generated
+        .join("reports")
+        .join("minecraft")
+        .join("components")
+        .join("item");
+    for entry in fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))? {
+        let path = entry?.path();
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let report = read_json(&path)?;
+        let mut kept = Map::new();
+        if let Some(components) = report["components"].as_object() {
+            for (k, v) in components {
+                if ITEM_COMPONENTS.contains(&k.as_str()) {
+                    kept.insert(k.trim_start_matches("minecraft:").to_string(), v.clone());
+                }
+            }
+        }
+        items.insert(format!("minecraft:{stem}"), Value::Object(kept));
+    }
+    obj.insert("items".into(), Value::Object(items));
+
+    let mut loot = Map::new();
+    let dir = generated
+        .join("data")
+        .join("minecraft")
+        .join("loot_table")
+        .join("blocks");
+    for entry in fs::read_dir(&dir)? {
+        let path = entry?.path();
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            loot.insert(format!("minecraft:{stem}"), read_json(&path)?);
+        }
+    }
+    obj.insert("block_loot".into(), Value::Object(loot));
+
+    let mut recipes = Map::new();
+    let dir = generated.join("data").join("minecraft").join("recipe");
+    let mut files = Vec::new();
+    collect_files(&dir, &mut files)?;
+    files.sort();
+    for path in files {
+        let recipe = read_json(&path)?;
+        if RECIPE_TYPES.contains(&recipe["type"].as_str().unwrap_or("")) {
+            let name = path.strip_prefix(&dir)?.with_extension("");
+            let name = name.to_string_lossy().replace('\\', "/");
+            recipes.insert(format!("minecraft:{name}"), recipe);
+        }
+    }
+    obj.insert("recipes".into(), Value::Object(recipes));
+    Ok(out)
 }

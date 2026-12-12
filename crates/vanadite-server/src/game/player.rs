@@ -11,6 +11,7 @@ use vanadite_protocol::nbt::Text;
 use vanadite_protocol::{Position, VarInt};
 use vanadite_world::{BlockPos, ChunkPos, World};
 
+use super::blocks;
 use super::chunk_packets::chunk_payload;
 use super::io::{Inbound, PlayerSink};
 use crate::config::GameMode;
@@ -53,15 +54,19 @@ pub struct Outbox {
     pub chunk_requests: Vec<ChunkPos>,
     /// Game mode switches requested with F3+F4: (entity id, game mode).
     pub game_mode_requests: Vec<(i32, GameMode)>,
+    /// Containers and workstations players opened: (entity id, kind, position).
+    pub open_menus: Vec<(i32, &'static str, BlockPos)>,
 }
 
 /// A block a player changed this tick.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct PlayerBlock {
     pub entity_id: i32,
     pub pos: BlockPos,
     pub old: BlockState,
     pub new: BlockState,
+    /// Further blocks changed with it (the other half of a door or bed): (pos, old, new).
+    pub also: Vec<(BlockPos, BlockState, BlockState)>,
 }
 
 #[derive(Debug)]
@@ -659,13 +664,21 @@ impl Player {
                     !s.is_air() && (self.game_mode == GameMode::Creative || !unbreakable(s))
                 });
             if let Some(old) = current.filter(|_| allowed)
-                && ctx.world.set_block(bp, BlockState::AIR).is_some()
+                && ctx.world.set_block(bp, blocks::remains(old)).is_some()
             {
+                let mut also = Vec::new();
+                if let Some(other) = blocks::other_part(ctx.world, bp, old)
+                    && let Some(o) = ctx.world.block(other)
+                    && ctx.world.set_block(other, blocks::remains(o)).is_some()
+                {
+                    also.push((other, o, blocks::remains(o)));
+                }
                 out.player_blocks.push(PlayerBlock {
                     entity_id: self.entity_id,
                     pos: bp,
                     old,
-                    new: BlockState::AIR,
+                    new: blocks::remains(old),
+                    also,
                 });
             } else if let Some(actual) = current {
                 self.send(&p::BlockUpdate {
@@ -680,6 +693,12 @@ impl Player {
     }
 
     fn handle_use_item_on(&mut self, u: &p::UseItemOn, ctx: &TickCtx<'_>, out: &mut Outbox) {
+        if self.try_interact(u, ctx, out) {
+            self.send(&p::BlockChangedAck {
+                sequence: u.sequence,
+            });
+            return;
+        }
         let placed = self.try_place(u, ctx, out);
         if !placed {
             // Undo the client's prediction for the affected positions.
@@ -700,54 +719,150 @@ impl Player {
         });
     }
 
+    /// Right-click on an interactive block (doors, levers, containers). Sneaking with an item
+    /// in hand skips the interaction, as in vanilla.
+    fn try_interact(&mut self, u: &p::UseItemOn, ctx: &TickCtx<'_>, out: &mut Outbox) -> bool {
+        if self.game_mode == GameMode::Spectator || !self.in_reach(u.pos) {
+            return false;
+        }
+        let sneaking = self.look.input & p::input::SHIFT != 0;
+        let holding = self.inventory[self.hand_slot(0)].is_some() || self.inventory[45].is_some();
+        if sneaking && holding {
+            return false;
+        }
+        let pos = BlockPos::new(u.pos.x, u.pos.y, u.pos.z);
+        let Some(state) = ctx.world.block(pos) else {
+            return false;
+        };
+        match blocks::interact(ctx.world, pos, state) {
+            blocks::Interaction::Changed(changes) => {
+                for (pos, new) in changes {
+                    if ctx.world.set_block(pos, new).is_some() {
+                        out.block_changes.push((pos, new));
+                    }
+                }
+                self.look.swing = u.hand.0 == 0;
+                true
+            }
+            blocks::Interaction::Open(kind) => {
+                out.open_menus.push((self.entity_id, kind, pos));
+                true
+            }
+            blocks::Interaction::Pass => false,
+        }
+    }
+
+    /// The slot of the hand used by a packet's `hand` field.
+    fn hand_slot(&self, hand: i32) -> usize {
+        if hand == 1 {
+            45
+        } else {
+            36 + self.selected_slot as usize
+        }
+    }
+
     fn try_place(&mut self, u: &p::UseItemOn, ctx: &TickCtx<'_>, out: &mut Outbox) -> bool {
         if !matches!(self.game_mode, GameMode::Creative | GameMode::Survival) {
             return false;
         }
-        let slot = if u.hand.0 == 1 {
-            45
-        } else {
-            36 + self.selected_slot as usize
-        };
+        let slot = self.hand_slot(u.hand.0);
         let Some((item, _)) = self.inventory[slot] else {
             return false;
         };
-        let Some(state) = ctx.item_blocks.get(item as usize).copied().flatten() else {
+        let Some(item_name) = item_name(item) else {
+            return false;
+        };
+        let is_block = ctx
+            .item_blocks
+            .get(item as usize)
+            .copied()
+            .flatten()
+            .is_some();
+        if !is_block && blocks::block_for_item(item_name).is_none() {
+            return false;
+        }
+        let Some(face) = blocks::Dir::from_face(u.face.0) else {
             return false;
         };
         let clicked = BlockPos::new(u.pos.x, u.pos.y, u.pos.z);
         let Some(clicked_state) = ctx.world.block(clicked) else {
             return false;
         };
-        let target = if replaceable(clicked_state) {
-            u.pos
-        } else {
-            match u.pos.offset_face(u.face.0) {
-                Some(p) => p,
-                None => return false,
+        let click = blocks::Click {
+            clicked,
+            face,
+            cursor: (u.cursor_x, u.cursor_y, u.cursor_z),
+            yaw: self.rot.0,
+            pitch: self.rot.1,
+            sneaking: self.look.input & p::input::SHIFT != 0,
+        };
+        let same_block = blocks::block_for_item(item_name).unwrap_or(item_name);
+        let mut targets = Vec::with_capacity(2);
+        if clicked_state.is_replaceable() || clicked_state.block().name == same_block {
+            targets.push(clicked);
+        }
+        targets.push(blocks::step(clicked, face));
+        let Some(changes) = targets
+            .into_iter()
+            .find_map(|t| blocks::place(item_name, ctx.world, &click, t))
+        else {
+            return false;
+        };
+        let allowed = changes.iter().all(|(pos, state)| {
+            self.in_reach(Position::new(pos.x, pos.y, pos.z))
+                && self.loaded.contains(&pos.chunk())
+                && (state.collision_boxes().is_empty() || !self.intersects(*pos))
+        });
+        if !allowed {
+            return false;
+        }
+        let mut applied = Vec::with_capacity(changes.len());
+        for (pos, state) in changes {
+            match ctx.world.set_block(pos, state) {
+                Some(old) => applied.push((pos, old, state)),
+                None => {
+                    // Roll back what was already placed.
+                    for (pos, old, _) in applied {
+                        ctx.world.set_block(pos, old);
+                    }
+                    return false;
+                }
             }
-        };
-        let bp = BlockPos::new(target.x, target.y, target.z);
-        if !self.in_reach(target) || !self.loaded.contains(&bp.chunk()) || self.intersects(bp) {
-            return false;
         }
-        let old = match ctx.world.block(bp) {
-            Some(existing) if replaceable(existing) => existing,
-            _ => return false,
-        };
-        if ctx.world.set_block(bp, state).is_none() {
-            return false;
-        }
+        let (pos, old, new) = applied[0];
         out.player_blocks.push(PlayerBlock {
             entity_id: self.entity_id,
-            pos: bp,
+            pos,
             old,
-            new: state,
+            new,
+            also: applied[1..].to_vec(),
         });
+        if self.game_mode == GameMode::Survival {
+            self.take_from_slot(slot, 1);
+            if let Some(remainder) = item_name
+                .strip_suffix("_bucket")
+                .filter(|_| item_name != "minecraft:bucket")
+                .and(item_id("minecraft:bucket"))
+                && self.inventory[slot].is_none()
+            {
+                self.inventory[slot] = Some((remainder, 1));
+            }
+            self.send_slots(&[slot]);
+        }
         if u.hand.0 == 0 {
             self.look.swing = true;
         }
         true
+    }
+
+    /// Removes `count` items from a slot.
+    pub fn take_from_slot(&mut self, slot: usize, count: i32) {
+        if let Some((item, n)) = self.inventory[slot] {
+            self.inventory[slot] = (n > count).then_some((item, n - count));
+            if slot == self.hand_slot(0) || slot == 45 {
+                self.look.equipment_dirty = true;
+            }
+        }
     }
 
     /// Whether a full block at `b` would overlap the player's bounding box.
@@ -855,14 +970,6 @@ pub fn inventory_index(menu_slot: usize) -> Option<i32> {
     })
 }
 
-fn replaceable(state: BlockState) -> bool {
-    state.is_air()
-        || matches!(
-            state.block().name,
-            "minecraft:water" | "minecraft:lava" | "minecraft:short_grass" | "minecraft:fern"
-        )
-}
-
 /// Blocks survival players cannot break (hardness -1 in vanilla).
 fn unbreakable(state: BlockState) -> bool {
     matches!(
@@ -907,6 +1014,18 @@ pub fn item_blocks() -> Vec<Option<BlockState>> {
         .collect()
 }
 
+/// Name of an item id.
+pub fn item_name(item: i32) -> Option<&'static str> {
+    vanadite_data::static_registry("minecraft:item")?
+        .get(usize::try_from(item).ok()?)
+        .copied()
+}
+
+/// Id of an item name.
+pub fn item_id(name: &str) -> Option<i32> {
+    vanadite_data::static_registry_id("minecraft:item", name).map(|i| i as i32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -936,3 +1055,4 @@ mod tests {
         assert_eq!(map[stick as usize], None);
     }
 }
+

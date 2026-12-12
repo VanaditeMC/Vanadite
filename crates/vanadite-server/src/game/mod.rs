@@ -1,5 +1,6 @@
 //! The game thread: a fixed 20 TPS loop that ticks player regions in parallel.
 
+pub mod blocks;
 pub mod chunk_packets;
 mod command_tree;
 mod commands;
@@ -266,8 +267,9 @@ impl Game {
             }
         }
         for change in out.player_blocks {
-            let state = self.check_player_block(change);
-            self.broadcast_block(change.pos, state);
+            if self.check_player_block(&change) {
+                self.player_block_changed(&change);
+            }
         }
         for (entity_id, message) in out.chat {
             self.chat(entity_id, message);

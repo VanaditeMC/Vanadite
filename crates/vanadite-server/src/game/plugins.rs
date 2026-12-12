@@ -141,14 +141,15 @@ impl Game {
         });
     }
 
-    /// Lets plugins veto a block a player changed; returns the state to broadcast.
-    pub(super) fn check_player_block(&mut self, change: PlayerBlock) -> vanadite_data::BlockState {
+    /// Lets plugins veto a block a player changed. A vetoed change is undone (with the blocks
+    /// changed along with it) and the player is corrected; returns whether the change stands.
+    pub(super) fn check_player_block(&mut self, change: &PlayerBlock) -> bool {
         let Some(i) = self
             .players
             .iter()
             .position(|p| p.entity_id == change.entity_id)
         else {
-            return change.new;
+            return true;
         };
         let player = plugin_player(&self.players[i]);
         let pos = PluginPos {
@@ -157,34 +158,45 @@ impl Game {
             z: change.pos.z,
         };
         let Some(host) = self.plugin_snapshot() else {
-            return change.new;
+            return true;
         };
-        let (allowed, actions) = if change.new.is_air() {
+        let broke = change.new == super::blocks::remains(change.old) && change.old != change.new;
+        let (allowed, actions) = if broke {
             host.block_break(&player, pos, &change.old.to_canonical_string())
         } else {
             host.block_place(&player, pos, &change.new.to_canonical_string())
         };
         self.apply_plugin_actions(actions);
         if allowed {
-            return change.new;
+            return true;
         }
         // Undo the change unless something else already replaced the block.
-        if self.world.block(change.pos) == Some(change.new) {
-            self.world.set_block(change.pos, change.old);
+        let all = std::iter::once((change.pos, change.old, change.new))
+            .chain(change.also.iter().copied());
+        for (pos, old, new) in all {
+            if self.world.block(pos) == Some(new) {
+                self.world.set_block(pos, old);
+            }
+            let actual = self.world.block(pos).unwrap_or(old);
+            if let Some(i) = self
+                .players
+                .iter()
+                .position(|p| p.entity_id == change.entity_id)
+            {
+                self.players[i].send(&p::BlockUpdate {
+                    pos: Position::new(pos.x, pos.y, pos.z),
+                    state: VarInt(actual.0 as i32),
+                });
+            }
         }
-        let actual = self.world.block(change.pos).unwrap_or(change.old);
         if let Some(i) = self
             .players
             .iter()
             .position(|p| p.entity_id == change.entity_id)
         {
-            self.players[i].send(&p::BlockUpdate {
-                pos: Position::new(change.pos.x, change.pos.y, change.pos.z),
-                state: VarInt(actual.0 as i32),
-            });
             self.players[i].send_inventory();
         }
-        actual
+        false
     }
 
     fn player_index(&self, id: &str) -> Option<usize> {
@@ -284,6 +296,27 @@ impl Game {
         if let Some(host) = self.plugin_snapshot() {
             let actions = host.disable_all();
             self.apply_plugin_actions(actions);
+        }
+    }
+}
+
+impl Game {
+    /// Broadcasts an accepted player block change and updates the blocks around it.
+    pub(super) fn player_block_changed(&mut self, change: &PlayerBlock) {
+        let mut positions = vec![change.pos];
+        self.broadcast_block(change.pos, change.new);
+        for &(pos, _, new) in &change.also {
+            self.broadcast_block(pos, new);
+            positions.push(pos);
+        }
+        self.after_block_changes(&positions);
+    }
+
+    /// Runs neighbour updates for changed positions and broadcasts their results.
+    pub(super) fn after_block_changes(&mut self, positions: &[BlockPos]) {
+        let updates = super::blocks::neighbor_updates(&*self.world, positions);
+        for update in updates {
+            self.broadcast_block(update.pos, update.new);
         }
     }
 }
