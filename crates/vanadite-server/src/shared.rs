@@ -24,12 +24,19 @@ pub struct Shared {
     pub joins: mpsc::Sender<NewPlayer>,
     /// Registry data and tags sent during configuration (prebuilt once).
     pub registry_payloads: Vec<Vec<u8>>,
+    /// Operators, permissions, bans and whitelist.
+    pub access: RwLock<crate::access::Access>,
     favicon: Option<String>,
     stopping: AtomicBool,
 }
 
 impl Shared {
-    pub fn new(config: Config, joins: mpsc::Sender<NewPlayer>, icon: Option<Vec<u8>>) -> Self {
+    pub fn new(
+        config: Config,
+        joins: mpsc::Sender<NewPlayer>,
+        icon: Option<Vec<u8>>,
+        access: crate::access::Access,
+    ) -> Self {
         let icon = icon.unwrap_or_else(|| BUILTIN_FAVICON.to_vec());
         let favicon = Some(format!(
             "data:image/png;base64,{}",
@@ -42,6 +49,7 @@ impl Shared {
             sample: RwLock::new(Vec::new()),
             joins,
             registry_payloads: registry_payloads(),
+            access: RwLock::new(access),
             favicon,
             stopping: AtomicBool::new(false),
         }
@@ -138,7 +146,12 @@ mod tests {
     #[test]
     fn status_json_has_required_fields() {
         let (tx, _rx) = mpsc::channel();
-        let s = Shared::new(Config::default(), tx, None);
+        let s = Shared::new(
+            Config::default(),
+            tx,
+            None,
+            crate::access::Access::in_memory(),
+        );
         let v: serde_json::Value = serde_json::from_str(&s.status_json()).expect("json");
         assert_eq!(v["version"]["protocol"], vanadite_data::PROTOCOL_VERSION);
         assert_eq!(v["players"]["max"], 20);

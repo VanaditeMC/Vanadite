@@ -29,7 +29,11 @@ version manifest. This build targets **Minecraft 26.4 (protocol 778)**.
 - The Vanadite World Format (VWF, `.vnd`): crash-safe, checksummed and compressed chunk
   storage. See the [specification](docs/vwf/SPEC.md).
 - Players are grouped into regions that are ticked in parallel on a worker pool.
-- Console commands, TPS/MSPT and region statistics, autosave, clean shutdown and crash
+- Other players are visible with their skins, armour, held items, sneaking and elytra
+  gliding.
+- Commands with tab completion, operators, permission nodes, bans and a whitelist.
+- Velocity modern forwarding and VanaRelay forwarding.
+- TPS/MSPT and region statistics, autosave, clean shutdown and crash
   reports.
 
 ## Running Vanadite
@@ -54,14 +58,13 @@ Command-line options:
 Set the `RUST_LOG` environment variable to change log verbosity, for example
 `RUST_LOG=debug`.
 
-### Console commands
+### Commands and permissions
 
-`help`, `list`, `tps`, `status`, `say <message>`, `gamemode <mode> <player>`,
-`kick <player> [reason]`, `save`, `stop`. Stopping with Ctrl+C or SIGTERM also saves the
-world.
-
-Players can use `/help`, `/list`, `/tps` and `/status`. There is no permission system yet,
-so administrative commands are console-only.
+The console and players share one set of commands, including `/tp`, `/give`, `/gamemode`,
+`/time`, `/op`, `/ban` and `/whitelist`. Players get tab completion for the commands they
+may use. Operators and permission nodes are kept in `ops.toml` and `permissions.toml` in the
+server directory. See [docs/commands.md](docs/commands.md). Stopping with Ctrl+C or SIGTERM
+also saves the world.
 
 ### Configuration
 

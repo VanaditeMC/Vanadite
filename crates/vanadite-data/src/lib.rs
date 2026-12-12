@@ -165,6 +165,13 @@ pub fn static_registry(name: &str) -> Option<&'static [&'static str]> {
         .map(|(_, e)| *e)
 }
 
+/// Default maximum stack size of an item (by `minecraft:item` id); `None` for unknown ids.
+pub fn item_max_stack(item: i32) -> Option<u8> {
+    usize::try_from(item)
+        .ok()
+        .and_then(|i| generated::ITEM_MAX_STACK.get(i).copied())
+}
+
 /// Protocol id of an entry in a built-in registry.
 pub fn static_registry_id(registry: &str, entry: &str) -> Option<u32> {
     static_registry(registry)?
@@ -251,6 +258,15 @@ mod tests {
         );
         let overworld = dimension_type("minecraft:overworld").expect("overworld");
         assert!(overworld.height > 0 && overworld.height % 16 == 0);
+    }
+
+    #[test]
+    fn item_stack_sizes_come_from_the_generator() {
+        let id = |n| static_registry_id("minecraft:item", n).expect("item") as i32;
+        assert_eq!(item_max_stack(id("minecraft:stone")), Some(64));
+        assert_eq!(item_max_stack(id("minecraft:ender_pearl")), Some(16));
+        assert_eq!(item_max_stack(id("minecraft:elytra")), Some(1));
+        assert_eq!(item_max_stack(-1), None);
     }
 
     #[test]

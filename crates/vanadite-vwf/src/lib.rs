@@ -233,6 +233,20 @@ impl VwfWorld {
         write_record(&self.player_path(uuid), PLAYER_KIND, PLAYER_VERSION, &f.0)
     }
 
+    /// Hyphenated UUIDs and names of all saved players (unreadable records are skipped).
+    pub fn saved_players(&self) -> Vec<(String, String)> {
+        let Ok(dir) = std::fs::read_dir(self.root.join("players")) else {
+            return Vec::new();
+        };
+        dir.filter_map(|e| {
+            let name = e.ok()?.file_name().into_string().ok()?;
+            let uuid = name.strip_suffix(".vnd")?.to_string();
+            let data = self.load_player(&uuid).ok()??;
+            Some((uuid, data.name))
+        })
+        .collect()
+    }
+
     /// Chunk storage for a dimension such as `minecraft:overworld`.
     pub fn dimension_storage(
         &self,

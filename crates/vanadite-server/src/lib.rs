@@ -1,5 +1,6 @@
 //! The Vanadite server: networking, login, configuration phase and the game loop.
 
+pub mod access;
 pub mod auth;
 pub mod config;
 pub mod crash;
@@ -231,7 +232,8 @@ pub fn start(config: Config, base_dir: &Path) -> anyhow::Result<RunningServer> {
 
     let (join_tx, join_rx) = mpsc::channel();
     let (cmd_tx, cmd_rx) = mpsc::channel();
-    let shared = Arc::new(Shared::new(config.clone(), join_tx, icon));
+    let access = access::Access::load(base_dir)?;
+    let shared = Arc::new(Shared::new(config.clone(), join_tx, icon, access));
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(threads(config.threads.network_workers))
@@ -269,6 +271,7 @@ pub fn start(config: Config, base_dir: &Path) -> anyhow::Result<RunningServer> {
         commands: cmd_rx,
         executor,
         chunk_pool,
+        base_dir: base_dir.to_path_buf(),
     })?;
     let game_thread = std::thread::Builder::new()
         .name("vanadite-tick".into())

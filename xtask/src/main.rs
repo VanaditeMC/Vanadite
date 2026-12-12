@@ -240,6 +240,8 @@ struct Output {
     /// registry -> tag -> resolved numeric ids
     tags: BTreeMap<String, BTreeMap<String, Vec<u32>>>,
     dimension_types: BTreeMap<String, DimensionType>,
+    /// Default maximum stack size per item, in `minecraft:item` id order.
+    item_max_stack: Vec<u8>,
 }
 
 #[derive(Serialize)]
@@ -455,6 +457,25 @@ fn normalize(version: &str, jar: &Path, generated: &Path) -> Result<Output> {
     }
     let tags = resolve_tags(&data.join("tags"), &id_lookup)?;
 
+    // Default item components: only the maximum stack size is needed so far.
+    let components = reports.join("minecraft").join("components").join("item");
+    let mut item_max_stack = Vec::new();
+    for name in registries.get("minecraft:item").context("item registry")? {
+        let file = components.join(format!(
+            "{}.json",
+            name.strip_prefix("minecraft:").unwrap_or(name)
+        ));
+        let v = read_json(&file)?;
+        let max = v["components"]["minecraft:max_stack_size"]
+            .as_u64()
+            .with_context(|| format!("max_stack_size of {name}"))?;
+        ensure!(
+            (1..=99).contains(&max),
+            "max_stack_size of {name} out of range"
+        );
+        item_max_stack.push(max as u8);
+    }
+
     Ok(Output {
         game_version: version.to_owned(),
         protocol_version,
@@ -467,6 +488,7 @@ fn normalize(version: &str, jar: &Path, generated: &Path) -> Result<Output> {
         synchronized_registries,
         tags,
         dimension_types,
+        item_max_stack,
     })
 }
 

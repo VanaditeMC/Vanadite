@@ -86,8 +86,10 @@ pub struct Player {
     pub selected_slot: u8,
     /// Set when the player must be removed, with the reason.
     pub removed: Option<String>,
-    /// Operator permission level (0 to 4).
+    /// Operator level shown to the client (0 to 4); enables the F3+F4 switcher from 2.
     pub op_level: u8,
+    /// IP address, for bans.
+    pub address: String,
     /// Entity state seen by other players.
     pub look: Look,
     /// Entity ids of the other players this client currently has spawned.
@@ -164,6 +166,7 @@ impl Player {
             selected_slot: 0,
             removed: None,
             op_level: 0,
+            address: String::new(),
             look: Look {
                 shared_flags: 0,
                 pose: p::data::pose::STANDING,
@@ -233,6 +236,75 @@ impl Player {
                     item: p::ItemStack { item, count },
                 });
             }
+        }
+    }
+
+    /// Adds items like the reference: first onto matching stacks, then into empty slots
+    /// (hotbar before the main inventory). Returns how many did not fit.
+    pub fn give(&mut self, item: i32, count: i32, max_stack: i32) -> i32 {
+        let order: Vec<usize> = (36..=44).chain(9..=35).collect();
+        let mut left = count;
+        let mut changed = Vec::new();
+        for &slot in &order {
+            if left == 0 {
+                break;
+            }
+            if let Some((id, n)) = self.inventory[slot]
+                && id == item
+                && n < max_stack
+            {
+                let add = left.min(max_stack - n);
+                self.inventory[slot] = Some((id, n + add));
+                left -= add;
+                changed.push(slot);
+            }
+        }
+        for &slot in &order {
+            if left == 0 {
+                break;
+            }
+            if self.inventory[slot].is_none() {
+                let add = left.min(max_stack);
+                self.inventory[slot] = Some((item, add));
+                left -= add;
+                changed.push(slot);
+            }
+        }
+        self.send_slots(&changed);
+        left
+    }
+
+    /// Removes all items, or only those with id `filter`. Returns the number of items removed.
+    pub fn clear(&mut self, filter: Option<i32>) -> i32 {
+        let mut removed = 0;
+        let mut changed = Vec::new();
+        for slot in 5..self.inventory.len() {
+            if let Some((id, n)) = self.inventory[slot]
+                && filter.is_none_or(|f| f == id)
+            {
+                self.inventory[slot] = None;
+                removed += n;
+                changed.push(slot);
+            }
+        }
+        self.send_slots(&changed);
+        removed
+    }
+
+    fn send_slots(&mut self, slots: &[usize]) {
+        for &slot in slots {
+            if let Some(index) = inventory_index(slot) {
+                let item = self.inventory[slot].map_or(p::ItemStack::EMPTY, |(item, count)| {
+                    p::ItemStack { item, count }
+                });
+                self.send(&p::SetPlayerInventory {
+                    slot: VarInt(index),
+                    item,
+                });
+            }
+        }
+        if !slots.is_empty() {
+            self.look.equipment_dirty = true;
         }
     }
 
@@ -442,12 +514,12 @@ impl Player {
             }
             Inbound::Punch => self.look.swing = true,
             Inbound::UseItem(_) => {}
-            Inbound::ChangeGameMode(id) => match GameMode::from_id(id.clamp(0, 3) as u8) {
-                Some(mode) if self.op_level >= 2 => {
-                    out.game_mode_requests.push((self.entity_id, mode))
+            Inbound::ChangeGameMode(id) => {
+                // Permission is checked on the game thread.
+                if let Some(mode) = u8::try_from(id).ok().and_then(GameMode::from_id) {
+                    out.game_mode_requests.push((self.entity_id, mode));
                 }
-                _ => {}
-            },
+            }
             Inbound::Loaded => {}
             Inbound::Closed(reason) => {
                 self.removed.get_or_insert(reason);

@@ -22,20 +22,21 @@ it is tested (see [COMPATIBILITY.md](COMPATIBILITY.md)).
 - [x] Breaking and placing blocks, chat, tab list
 - [x] VWF storage with crash-recovery tests; persistence of world and players
 - [x] Region-based scheduling of player ticks
-- [ ] Other players visible as entities
+- [x] Other players visible as entities (integration test; not yet confirmed with two real clients)
 - [ ] Block light and horizontal sky-light propagation
 - [ ] Block placement states (orientation) and survival mining times
+- [x] Commands with tab completion, operators, permission nodes, bans and a whitelist
+- [x] Velocity and VanaRelay forwarding (server side)
 
 ## Phase 3: Vanilla mechanics
 
 Inventories and items, entities and mobs, block updates, fluids, redstone, the day/night
-cycle, weather, health and hunger, the Nether and the End, vanilla world generation, the
-command tree with permissions.
+cycle (basic version done), weather, health and hunger, the Nether and the End, vanilla
+world generation, the remaining vanilla commands and selector arguments.
 
 ## Phase 4: Extensibility and interoperability
 
-WASM component plugins with Wasmtime and WIT, the Vanadite SDK, Velocity modern
-forwarding, and Anvil import/export with a converter that never overwrites source worlds.
+WASM component plugins with Wasmtime and WIT, the Vanadite SDK, and Anvil import/export with a converter that never overwrites source worlds.
 
 ## Phase 5: Distribution and performance
 

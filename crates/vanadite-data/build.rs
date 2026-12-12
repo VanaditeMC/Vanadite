@@ -18,6 +18,7 @@ struct Input {
     synchronized_registries: Vec<(String, Vec<String>)>,
     tags: BTreeMap<String, BTreeMap<String, Vec<u32>>>,
     dimension_types: BTreeMap<String, DimensionType>,
+    item_max_stack: Vec<u8>,
 }
 
 #[derive(Deserialize)]
@@ -235,6 +236,15 @@ fn main() {
         );
     }
     w(&mut out, "];\n");
+
+    w(
+        &mut out,
+        &format!(
+            "pub static ITEM_MAX_STACK: [u8; {}] = {:?};\n",
+            input.item_max_stack.len(),
+            input.item_max_stack
+        ),
+    );
 
     let out_path = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR")).join("generated.rs");
     std::fs::write(out_path, out).expect("write generated.rs");

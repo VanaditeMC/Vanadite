@@ -26,8 +26,8 @@ client.
 | Offline mode | 🟡 | Tested with the simulated client. Offline UUIDs match the common `OfflinePlayer:` scheme. |
 | Network compression | 🟡 | Tested with the simulated client. |
 | Configuration phase (registries, tags, features) | 🟡 | Registries are sent as references to the client's built-in `minecraft:core` pack. Clients without that pack are disconnected with a message. |
-| Velocity modern forwarding | ⚪ | Planned (phase 4). |
-| VanaRelay forwarding | ⚪ | Planned (phase 6). |
+| Velocity modern forwarding | 🟡 | Server side of forwarding version 1. The signature check and the rejection of direct connections are unit-tested. Not yet tested with a real Velocity proxy. See [docs/forwarding.md](docs/forwarding.md). |
+| VanaRelay forwarding | 🟡 | Server side, with a challenge against replays. An integration test signs the answer like the proxy and checks that direct and wrongly signed logins are refused. Not yet tested with VanaRelay itself. |
 | Transfer packets, cookies | ⚪ | |
 
 ## Playing
@@ -37,18 +37,22 @@ client.
 | Joining the world | 🟡 | Tested with the simulated client. Manually verified once with a real 26.4 client (Fabric with client-side performance mods), in online mode on Windows. |
 | Chunk streaming and unloading | 🟡 | Chunks are sent in batches at the rate the client reports. Light: sky light only, propagating straight down. Block light is always zero. |
 | Movement | 🟡 | Positions are accepted with a basic sanity check: at most 100 blocks per packet, and the position must be finite. There is no collision or speed validation. |
-| Other players visible as entities | ⚪ | Players only appear in the tab list so far. |
+| Other players visible as entities | 🟡 | Movement, head rotation, sneaking, sprinting, arm swings, held items, armour, skin layers and elytra gliding. The packet layouts were decoded with the official codecs, and an integration test covers spawning, movement, gliding and despawning. Not yet confirmed with two real clients. |
+| Elytra | 🟡 | The server sets and clears the gliding state like the reference. Durability and fireworks are not implemented. Not yet confirmed with a real client. |
 | Breaking blocks (creative) | 🟡 | Tested with the simulated client. Reach is checked. |
 | Breaking blocks (survival) | 🟡 | Mining time is not checked. Unbreakable blocks are protected. No drops. |
 | Placing blocks | 🟡 | Only from the creative inventory. Placement uses the block's default state, so there is no orientation and no special placement rules. Placing is refused inside the player. Items whose block has a different name, such as seeds and redstone, cannot be placed. |
 | Chat | 🟡 | Plain broadcast. Messages are not signed. |
 | Tab list | 🟡 | Add, remove, game mode and latency. |
-| Game modes | 🟡 | Switch modes with the console `gamemode` command. Survival lacks health, hunger, damage and an inventory. |
-| Commands | 🟡 | Only the console and informational commands listed in the README. The command tree is not sent, so there is no tab completion. There are no permissions. |
-| Inventory, items, crafting | ⚪ | |
-| Entities, mobs, block entities | ⚪ | |
+| Game modes | 🟡 | `/gamemode` and the F3+F4 switcher, both permission-checked. Survival lacks health, hunger and damage. |
+| Commands and tab completion | 🟡 | See [docs/commands.md](docs/commands.md). The command tree was decoded with the official codec, and an integration test covers `/op`, `/tp`, `/give`, F3+F4 and bans. Selector arguments, `^` coordinates, item components and most vanilla commands are missing. |
+| Operators, permissions, bans, whitelist | 🟡 | Stored as TOML. Unit and integration tests. No plugin API for permissions yet. |
+| Inventory | 🟡 | The inventory is saved and restored, and `/give` and `/clear` work. Survival pickup, dropping and crafting are not implemented. |
+| Crafting, item use | ⚪ | |
+| Mobs, other entities, block entities | ⚪ | Players are the only entities. |
 | Redstone, fluids, block updates | ⚪ | Blocks do not react to neighbours. |
-| Day/night cycle, weather | ⚪ | |
+| Day/night cycle | 🟡 | The time advances, is saved, and is controlled with `/time`. The time packet was decoded with the official codec. The `doDaylightCycle` rule cannot be changed in game yet. |
+| Weather | ⚪ | |
 | Nether, End, other dimensions | ⚪ | Overworld only. |
 
 ## World
@@ -56,7 +60,7 @@ client.
 | Feature | Status | Notes |
 | --- | --- | --- |
 | Vanadite World Format (VWF) chunk storage | 🟢 | Tests cover crash recovery (torn table writes, unpublished data), checksum detection, compaction and a round trip of all block states. |
-| Level and player data (VWF) | 🟡 | Stores the seed, spawn point, game time, and each player's position, rotation, game mode and selected slot. Inventories are not stored yet. |
+| Level and player data (VWF) | 🟡 | Stores the seed, spawn point, game time, time of day, and each player's position, rotation, game mode, selected slot and inventory. |
 | World generation | 🟡 | Vanadite's own deterministic terrain and a flat generator. Not vanilla terrain: no caves, structures, trees or biomes besides plains. |
 | Vanilla-identical world generation | ⚪ | |
 | Anvil (`.mca`) import/export | ⚪ | Planned (phase 4). |

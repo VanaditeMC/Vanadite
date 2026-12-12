@@ -1,6 +1,7 @@
 //! The game thread: a fixed 20 TPS loop that ticks player regions in parallel.
 
 pub mod chunk_packets;
+mod command_tree;
 mod commands;
 mod entities;
 pub mod io;
@@ -45,6 +46,8 @@ pub struct GameSetup {
     pub commands: mpsc::Receiver<String>,
     pub executor: RegionExecutor,
     pub chunk_pool: Arc<rayon::ThreadPool>,
+    /// Server directory (access lists live here).
+    pub base_dir: std::path::PathBuf,
 }
 
 pub struct Game {
@@ -70,6 +73,12 @@ pub struct Game {
     dimension_type: i32,
     player_entity_type: i32,
     elytra: Option<i32>,
+    /// Id of the overworld day clock in the synchronized registry.
+    clock: Option<i32>,
+    default_game_mode: GameMode,
+    /// Players that joined at some point, by lower-case name.
+    known_players: std::collections::HashMap<String, (vanadite_protocol::Uuid, String)>,
+    base_dir: std::path::PathBuf,
     last_autosave: Instant,
     last_unload: Instant,
     stop: bool,
@@ -101,6 +110,11 @@ impl Game {
             .map_or(0, |v| v as i32),
             elytra: vanadite_data::static_registry_id("minecraft:item", "minecraft:elytra")
                 .map(|v| v as i32),
+            clock: vanadite_data::synchronized_registry_id("minecraft:world_clock", OVERWORLD)
+                .map(|v| v as i32),
+            default_game_mode: setup.shared.config.server.default_game_mode,
+            known_players: commands::known_players(setup.vwf.saved_players()),
+            base_dir: setup.base_dir,
             shared: setup.shared,
             world: setup.world,
             vwf: setup.vwf,
@@ -152,6 +166,12 @@ impl Game {
 
     fn tick(&mut self, now: Instant) {
         self.level.game_time += 1;
+        if self.level.daylight_cycle {
+            self.level.day_time += 1;
+        }
+        if self.level.game_time % 20 == 0 {
+            self.broadcast_time();
+        }
         while let Ok(line) = self.commands.try_recv() {
             self.console_command(&line);
         }
@@ -253,14 +273,12 @@ impl Game {
             self.request_chunk(pos);
         }
         for (entity_id, mode) in out.game_mode_requests {
-            if let Some(name) = self
-                .players
-                .iter()
-                .find(|p| p.entity_id == entity_id)
-                .map(|p| p.profile.name.clone())
-            {
-                tracing::info!("{name} switched to {} mode", mode.name());
-                self.set_game_mode(&name, mode);
+            let Some(i) = self.players.iter().position(|p| p.entity_id == entity_id) else {
+                continue;
+            };
+            if self.may_use_command(entity_id, "gamemode") {
+                let line = self.change_game_mode(i, mode);
+                tracing::info!("{line} (game mode switcher)");
             }
         }
     }
@@ -356,8 +374,7 @@ impl Game {
             Some(d) => (
                 d.pos,
                 d.rotation,
-                GameMode::from_id(d.game_mode)
-                    .unwrap_or(self.shared.config.server.default_game_mode),
+                GameMode::from_id(d.game_mode).unwrap_or(self.default_game_mode),
                 d.selected_slot,
             ),
             None => (
@@ -367,7 +384,7 @@ impl Game {
                     f64::from(spawn.2) + 0.5,
                 ),
                 (0.0, 0.0),
-                self.shared.config.server.default_game_mode,
+                self.default_game_mode,
                 0,
             ),
         };
@@ -378,6 +395,7 @@ impl Game {
             entity_id, np.profile, np.sink, np.inbound, pos, rot, game_mode, view, now,
         );
         player.selected_slot = slot.min(8);
+        player.address = np.address;
         if let Some(d) = &saved {
             player.restore_inventory(&d.inventory);
         }
@@ -452,7 +470,12 @@ impl Game {
             content: msg.into(),
             overlay: false,
         });
+        self.remember_player(player.profile.id, &player.profile.name.clone());
         self.players.push(player);
+        let i = self.players.len() - 1;
+        self.send_command_tree(i);
+        let time = self.time_packet();
+        self.players[i].send(&time);
         self.update_online();
     }
 

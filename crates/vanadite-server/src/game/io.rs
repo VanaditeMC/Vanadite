@@ -188,6 +188,8 @@ impl PlayerSink {
 #[derive(Debug)]
 pub struct NewPlayer {
     pub profile: GameProfile,
+    /// The player's IP address (forwarded by the proxy when there is one).
+    pub address: String,
     pub info: Option<ClientInformationData>,
     pub sink: PlayerSink,
     pub inbound: mpsc::Receiver<Inbound>,

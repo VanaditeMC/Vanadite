@@ -31,7 +31,7 @@ pub async fn handle(stream: TcpStream, shared: Arc<Shared>) {
         .unwrap_or_else(|_| "?".into());
     let mut conn = Conn::new(stream);
     match run(&mut conn, &shared, &peer).await {
-        Ok(Some((profile, info))) => play(conn, shared, profile, info).await,
+        Ok(Some((profile, ip, info))) => play(conn, shared, profile, ip, info).await,
         Ok(None) => {}
         Err(NetError::Closed | NetError::Timeout) => {
             tracing::debug!(%peer, "connection closed before play")
@@ -52,7 +52,7 @@ async fn run(
     conn: &mut Conn,
     shared: &Shared,
     peer: &str,
-) -> Result<Option<(GameProfile, Option<ClientInformationData>)>, NetError> {
+) -> Result<Option<(GameProfile, String, Option<ClientInformationData>)>, NetError> {
     let hs: Intention = expect(&conn.recv_timeout(LOGIN_TIMEOUT).await?, "handshake")?;
     match hs.intent.0 {
         intent::STATUS => {
@@ -69,11 +69,11 @@ async fn run(
                 disconnect_login(conn, &msg).await;
                 return Ok(None);
             }
-            let Some(profile) = login(conn, shared, peer).await? else {
+            let Some((profile, ip)) = login(conn, shared, peer).await? else {
                 return Ok(None);
             };
             let info = configure(conn, shared).await?;
-            Ok(Some((profile, info)))
+            Ok(Some((profile, ip, info)))
         }
         other => Err(NetError::Rejected(format!(
             "unknown handshake intent {other}"
@@ -107,7 +107,7 @@ async fn login(
     conn: &mut Conn,
     shared: &Shared,
     peer: &str,
-) -> Result<Option<GameProfile>, NetError> {
+) -> Result<Option<(GameProfile, String)>, NetError> {
     let hello: login::Hello = expect(&conn.recv_timeout(LOGIN_TIMEOUT).await?, "login")?;
     if !auth::valid_name(&hello.name) {
         disconnect_login(conn, "Invalid username").await;
@@ -119,6 +119,7 @@ async fn login(
     }
 
     let proxy = &shared.config.proxy;
+    let mut forwarded_ip = None;
     let profile = if let Some(request) = crate::forwarding::request(proxy.mode) {
         conn.send(&login::CustomQuery {
             transaction_id: VarInt(1),
@@ -136,6 +137,7 @@ async fn login(
         match request.verify(&proxy.effective_secret(), data) {
             Ok(f) => {
                 tracing::info!(name = %f.profile.name, %peer, address = %f.address, "accepted forwarded player");
+                forwarded_ip = Some(f.address);
                 f.profile
             }
             Err(e) => {
@@ -194,6 +196,17 @@ async fn login(
         }
     };
 
+    let ip = forwarded_ip.unwrap_or_else(|| {
+        peer.parse::<std::net::SocketAddr>()
+            .map_or_else(|_| peer.to_string(), |a| a.ip().to_string())
+    });
+    let denial = shared.access.read().login_denial(profile.id, &ip);
+    if let Some(message) = denial {
+        tracing::info!(name = %profile.name, %ip, "login denied: {}", message.replace('\n', " "));
+        disconnect_login(conn, &message).await;
+        return Ok(None);
+    }
+
     if shared.online.load(Ordering::Acquire) >= shared.config.server.max_players as usize {
         disconnect_login(conn, "The server is full").await;
         return Ok(None);
@@ -230,7 +243,7 @@ async fn login(
         });
     }
     tracing::info!(name = %profile.name, uuid = %profile.id, %peer, "player logged in");
-    Ok(Some(profile))
+    Ok(Some((profile, ip)))
 }
 
 async fn configure(
@@ -308,6 +321,7 @@ async fn play(
     conn: Conn,
     shared: Arc<Shared>,
     profile: GameProfile,
+    address: String,
     info: Option<ClientInformationData>,
 ) {
     let (mut reader, writer) = conn.into_split();
@@ -319,6 +333,7 @@ async fn play(
         .joins
         .send(NewPlayer {
             profile,
+            address,
             info,
             sink,
             inbound: in_rx,

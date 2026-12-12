@@ -591,6 +591,107 @@ impl crate::Packet for SetEquipment {
     }
 }
 
+// ---------------------------------------------------------------- commands and time
+
+/// Flags of a command tree node.
+pub mod command_flags {
+    pub const ROOT: u8 = 0;
+    pub const LITERAL: u8 = 1;
+    pub const ARGUMENT: u8 = 2;
+    pub const EXECUTABLE: u8 = 0x04;
+    pub const REDIRECT: u8 = 0x08;
+    pub const CUSTOM_SUGGESTIONS: u8 = 0x10;
+}
+
+/// One node of the command tree sent to the client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandNode {
+    pub flags: u8,
+    pub children: Vec<i32>,
+    pub redirect: Option<i32>,
+    /// Literal text or argument name; `None` for the root.
+    pub name: Option<String>,
+    /// Encoded argument type: id in `minecraft:command_argument_type`, then its properties.
+    pub argument: Option<Vec<u8>>,
+    /// Id in `minecraft:command_suggestion_type` (with the custom suggestions flag).
+    pub suggestions: Option<i32>,
+}
+
+/// The command tree (encode-only); used by the client for parsing and tab completion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Commands {
+    pub nodes: Vec<CommandNode>,
+    pub root: i32,
+}
+
+impl crate::Packet for Commands {
+    const ID: i32 = cb::COMMANDS;
+
+    fn encode_body(&self, out: &mut Vec<u8>) {
+        write_var_int(out, self.nodes.len() as i32);
+        for n in &self.nodes {
+            out.push(n.flags);
+            write_var_int(out, n.children.len() as i32);
+            for c in &n.children {
+                write_var_int(out, *c);
+            }
+            if let Some(r) = n.redirect {
+                write_var_int(out, r);
+            }
+            if let Some(name) = &n.name {
+                name.encode(out);
+            }
+            if let Some(arg) = &n.argument {
+                out.extend_from_slice(arg);
+            }
+            if let Some(s) = n.suggestions {
+                write_var_int(out, s);
+            }
+        }
+        write_var_int(out, self.root);
+    }
+
+    fn decode_body(_: &mut Reader<'_>) -> Result<Self> {
+        Err(ProtocolError::InvalidValue("Commands is encode-only"))
+    }
+}
+
+/// State of one world clock: total ticks, partial tick and rate (0 when frozen).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClockState {
+    /// Id in the synchronized `minecraft:world_clock` registry.
+    pub clock: i32,
+    pub total_ticks: i64,
+    pub partial_tick: f32,
+    pub rate: f32,
+}
+
+/// Game time and world clocks (encode-only).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SetTime {
+    pub game_time: i64,
+    pub clocks: Vec<ClockState>,
+}
+
+impl crate::Packet for SetTime {
+    const ID: i32 = cb::SET_TIME;
+
+    fn encode_body(&self, out: &mut Vec<u8>) {
+        self.game_time.encode(out);
+        write_var_int(out, self.clocks.len() as i32);
+        for c in &self.clocks {
+            write_var_int(out, c.clock);
+            vanadite_protocol::VarLong(c.total_ticks).encode(out);
+            c.partial_tick.encode(out);
+            c.rate.encode(out);
+        }
+    }
+
+    fn decode_body(_: &mut Reader<'_>) -> Result<Self> {
+        Err(ProtocolError::InvalidValue("SetTime is encode-only"))
+    }
+}
+
 // ---------------------------------------------------------------- serverbound
 
 packet!(AcceptTeleportation = sb::ACCEPT_TELEPORTATION; {
@@ -641,6 +742,9 @@ packet!(ChunkBatchReceived = sb::CHUNK_BATCH_RECEIVED; { chunks_per_tick: f32 })
 packet!(PlayerLoaded = sb::PLAYER_LOADED; {});
 packet!(ClientTickEnd = sb::CLIENT_TICK_END; {});
 packet!(ChatCommand = sb::CHAT_COMMAND; { command: String });
+packet!(
+    /// Tab completion request for a command typed so far.
+    CommandSuggestion = sb::COMMAND_SUGGESTION; { id: VarInt, command: String });
 packet!(
     /// Chat message; signature data after the message is not interpreted yet.
     Chat = sb::CHAT; { message: String, rest: RemainingBytes });

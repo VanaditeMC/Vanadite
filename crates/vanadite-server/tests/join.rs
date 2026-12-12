@@ -360,3 +360,81 @@ fn vanarelay_forwarding_accepts_the_proxy_and_rejects_others() -> anyhow::Result
     server.wait()?;
     Ok(())
 }
+
+#[test]
+fn operators_commands_and_bans() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let server = vanadite_server::start(test_config(), dir.path())?;
+    let addr = server.local_addr().to_string();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    rt.block_on(async {
+        let mut alice = TestClient::join(&addr, "Alice").await?;
+        alice.wait_for_spawn(1).await?;
+        alice
+            .process_until(|c, _| c.op_level == Some(0) && c.command_trees > 0)
+            .await?;
+
+        // Not an operator: restricted commands are refused.
+        alice.command("tp 1 2 3").await?;
+        alice
+            .process_until(|c, _| c.messages.iter().any(|m| m.contains("restricted command")))
+            .await?;
+
+        // The console makes Alice an operator; she gets level 4 and a new tree.
+        assert!(server.commands().send("op Alice"));
+        alice.process_until(|c, _| c.op_level == Some(4)).await?;
+        assert!(dir.path().join("ops.toml").exists());
+
+        // /tp with block coordinates targets the block centre.
+        let before = alice.teleports;
+        alice.command("tp 100 70 -3").await?;
+        alice
+            .process_until(|c, _| c.teleports > before && c.position == (100.5, 70.0, -2.5))
+            .await?;
+        alice.command("tp Alice ~1 ~ ~").await?;
+        alice
+            .process_until(|c, _| c.position == (101.5, 70.0, -2.5))
+            .await?;
+
+        // /give fills stacks up to the item's maximum stack size.
+        let diamond = vanadite_data::static_registry_id("minecraft:item", "minecraft:diamond")
+            .expect("diamond") as i32;
+        alice.command("give @s diamond 70").await?;
+        alice
+            .process_until(|c, _| {
+                c.inventory.get(&0) == Some(&(diamond, 64))
+                    && c.inventory.get(&1) == Some(&(diamond, 6))
+            })
+            .await?;
+
+        // F3+F4 game mode switcher.
+        alice.send(&p::ChangeGameMode { mode: VarInt(3) }).await?;
+        alice.process_until(|c, _| c.game_mode == Some(3)).await?;
+
+        // Bans kick and keep the player out.
+        let mut bob = TestClient::join(&addr, "Bob").await?;
+        bob.wait_for_spawn(1).await?;
+        assert!(server.commands().send("ban Bob griefing"));
+        assert!(
+            bob.process_until(|_, _| false).await.is_err(),
+            "Bob is kicked"
+        );
+        let again = TestClient::join(&addr, "Bob").await;
+        assert!(
+            again
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains("griefing")),
+            "banned player cannot rejoin: {again:?}"
+        );
+        assert!(server.commands().send("pardon Bob"));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        TestClient::join(&addr, "Bob").await?;
+        anyhow::Ok(())
+    })?;
+    server.stop();
+    server.wait()?;
+    Ok(())
+}

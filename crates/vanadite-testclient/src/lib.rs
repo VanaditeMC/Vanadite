@@ -47,6 +47,14 @@ pub struct TestClient {
     pub entities: HashMap<i32, (f64, f64, f64)>,
     /// Last shared entity flags received per entity id.
     pub entity_flags: HashMap<i32, u8>,
+    /// Operator level announced for this player.
+    pub op_level: Option<u8>,
+    /// Number of command trees received.
+    pub command_trees: u32,
+    /// Inventory slots set by the server: (item id, count).
+    pub inventory: HashMap<i32, (i32, i32)>,
+    /// Last game mode set by the server.
+    pub game_mode: Option<u8>,
 }
 
 impl TestClient {
@@ -70,6 +78,10 @@ impl TestClient {
             block_updates: Vec::new(),
             entities: HashMap::new(),
             entity_flags: HashMap::new(),
+            op_level: None,
+            command_trees: 0,
+            inventory: HashMap::new(),
+            game_mode: None,
         })
     }
 
@@ -307,6 +319,31 @@ impl TestClient {
                 // Entries are (index, serializer, value); shared flags are index 0, a byte.
                 if let [0, 0, flags, ..] = d.data.0[..] {
                     self.entity_flags.insert(d.entity_id.0, flags);
+                }
+            }
+            cb::ENTITY_EVENT => {
+                let e = p::EntityEvent::from_body(&r.body)?;
+                if e.entity_id == self.entity_id
+                    && (p::entity_event::PERMISSION_LEVEL_ALL
+                        ..=p::entity_event::PERMISSION_LEVEL_ALL + 4)
+                        .contains(&e.event)
+                {
+                    self.op_level = Some(e.event - p::entity_event::PERMISSION_LEVEL_ALL);
+                }
+            }
+            cb::COMMANDS => self.command_trees += 1,
+            cb::SET_PLAYER_INVENTORY => {
+                let s = p::SetPlayerInventory::from_body(&r.body)?;
+                if s.item.count > 0 {
+                    self.inventory.insert(s.slot.0, (s.item.item, s.item.count));
+                } else {
+                    self.inventory.remove(&s.slot.0);
+                }
+            }
+            cb::GAME_EVENT => {
+                let g = p::GameEvent::from_body(&r.body)?;
+                if g.event == p::game_event::CHANGE_GAME_MODE {
+                    self.game_mode = Some(g.value as u8);
                 }
             }
             cb::DISCONNECT => bail!("disconnected by server"),
