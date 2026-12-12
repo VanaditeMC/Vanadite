@@ -33,6 +33,8 @@ version manifest. This build targets **Minecraft 26.4 (protocol 778)**.
   gliding.
 - Commands with tab completion, operators, permission nodes, bans and a whitelist.
 - Velocity modern forwarding and VanaRelay forwarding.
+- WebAssembly plugins with memory and time limits; see [docs/plugins.md](docs/plugins.md) and
+  the [SDK](https://github.com/VanaditeMC/SDK).
 - TPS/MSPT and region statistics, autosave, clean shutdown and crash
   reports.
 

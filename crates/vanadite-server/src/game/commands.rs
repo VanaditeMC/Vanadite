@@ -330,6 +330,14 @@ fn specs() -> &'static [Spec] {
             },
         },
         Spec {
+            name: "plugins",
+            aliases: &[],
+            level: 2,
+            usage: "/plugins",
+            description: "list loaded plugins",
+            tree: |n| lit(n).exec(),
+        },
+        Spec {
             name: "save-all",
             aliases: &[],
             level: 4,
@@ -519,6 +527,48 @@ impl Game {
         find_spec(name).is_some_and(|s| self.may_use(Sender::Player(entity_id), s))
     }
 
+    /// Plugin commands, without names taken by built-in commands.
+    fn plugin_commands(&self) -> Vec<vanadite_plugins::PluginCommand> {
+        let mut list = self
+            .plugins
+            .as_ref()
+            .map(|h| h.commands())
+            .unwrap_or_default();
+        for c in &mut list {
+            c.spec.aliases.retain(|a| find_spec(a).is_none());
+        }
+        list.retain(|c| find_spec(&c.spec.name).is_none());
+        list
+    }
+
+    fn may_use_plugin(&self, sender: Sender, spec: &vanadite_plugins::CommandSpec) -> bool {
+        let Sender::Player(id) = sender else {
+            return true;
+        };
+        self.index_of(id).is_some_and(|i| {
+            let p = &self.players[i];
+            self.shared.access.read().allows(
+                p.profile.id,
+                &p.profile.name,
+                &spec.permission,
+                spec.level,
+            )
+        })
+    }
+
+    fn run_plugin_command(&mut self, sender: Sender, name: &str, args: &[&str]) -> Option<Out> {
+        let command = self
+            .plugin_commands()
+            .into_iter()
+            .find(|c| c.spec.name == name || c.spec.aliases.iter().any(|a| a == name))?;
+        if !self.may_use_plugin(sender, &command.spec) {
+            return None;
+        }
+        let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
+        let lines = self.plugin_command(sender.player(), &command.spec.name, &args)?;
+        Some(lines.into_iter().map(Text::plain).collect())
+    }
+
     /// Sends a player the commands it may use and its operator level (for F3+F4 and the like).
     pub(super) fn send_command_tree(&mut self, i: usize) {
         let sender = Sender::Player(self.players[i].entity_id);
@@ -528,6 +578,13 @@ impl Game {
                 nodes.push((spec.tree)(spec.name));
                 for alias in spec.aliases {
                     nodes.push((spec.tree)(alias));
+                }
+            }
+        }
+        for command in self.plugin_commands() {
+            if self.may_use_plugin(sender, &command.spec) {
+                for name in std::iter::once(&command.spec.name).chain(&command.spec.aliases) {
+                    nodes.push(lit(name).exec().then(arg("args", Arg::Greedy).exec()));
                 }
             }
         }
@@ -666,17 +723,33 @@ impl Game {
                 .join(" ")
         };
         let Some(spec) = find_spec(&cmd).filter(|s| self.may_use(sender, s)) else {
+            if find_spec(&cmd).is_none()
+                && let Some(out) = self.run_plugin_command(sender, &cmd, &args)
+            {
+                return out;
+            }
             return err(format!(
                 "Unknown or restricted command: /{cmd}. Type /help for a list."
             ));
         };
         let usage = || err(format!("Usage: {}", spec.usage));
         match (spec.name, args.as_slice()) {
-            ("help", []) => specs()
-                .iter()
-                .filter(|s| self.may_use(sender, s))
-                .map(|s| Text::plain(format!("{} - {}", s.usage, s.description)))
-                .collect(),
+            ("help", []) => {
+                let mut out: Out = specs()
+                    .iter()
+                    .filter(|s| self.may_use(sender, s))
+                    .map(|s| Text::plain(format!("{} - {}", s.usage, s.description)))
+                    .collect();
+                for c in self.plugin_commands() {
+                    if self.may_use_plugin(sender, &c.spec) {
+                        out.push(Text::plain(format!(
+                            "{} - {}",
+                            c.spec.usage, c.spec.description
+                        )));
+                    }
+                }
+                out
+            }
             ("help", [name]) => match find_spec(name).filter(|s| self.may_use(sender, s)) {
                 Some(s) => ok(format!("{} - {}", s.usage, s.description)),
                 None => err(format!("Unknown command: {name}")),
@@ -1122,6 +1195,22 @@ impl Game {
                 }
                 for (id, _) in profiles {
                     self.refresh_permissions(id);
+                }
+                out
+            }
+            ("plugins", []) => {
+                let list = self
+                    .plugins
+                    .as_ref()
+                    .map(|h| h.summaries())
+                    .unwrap_or_default();
+                let mut out = ok(format!("Plugins ({}):", list.len()));
+                for p in list {
+                    let state = if p.enabled { "" } else { " (disabled)" };
+                    out.push(Text::plain(format!(
+                        "{} {} [{}.wasm]{state} - {}",
+                        p.info.name, p.info.version, p.file, p.info.description
+                    )));
                 }
                 out
             }

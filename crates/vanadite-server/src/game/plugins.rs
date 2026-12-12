@@ -1,0 +1,289 @@
+//! Connects the plugin host to the game: snapshots of game state for plugins, events, and the
+//! changes plugins ask for.
+
+use std::sync::Arc;
+
+use vanadite_packets::play as p;
+use vanadite_plugins::{Action, BlockPos as PluginPos, PluginHost, ServerView, Snapshot, Vec3};
+use vanadite_protocol::nbt::Text;
+use vanadite_protocol::{Position, Uuid, VarInt};
+use vanadite_world::{BlockPos, World};
+
+use super::Game;
+use super::player::{Player, PlayerBlock};
+use crate::config::GameMode;
+use crate::shared::Shared;
+
+/// What plugins may read live while they run.
+#[allow(missing_debug_implementations)]
+pub struct PluginView {
+    pub shared: Arc<Shared>,
+    pub world: Arc<World>,
+}
+
+impl ServerView for PluginView {
+    fn has_permission(&self, player: &str, name: &str, node: &str, level: u8) -> bool {
+        Uuid::parse(player)
+            .is_some_and(|id| self.shared.access.read().allows(id, name, node, level))
+    }
+
+    fn block(&self, pos: PluginPos) -> Option<String> {
+        self.world
+            .block(BlockPos::new(pos.x, pos.y, pos.z))
+            .map(|s| s.to_canonical_string())
+    }
+
+    fn valid_block_state(&self, state: &str) -> bool {
+        vanadite_data::BlockState::from_canonical_string(state).is_some()
+    }
+}
+
+fn plugin_mode(mode: GameMode) -> vanadite_plugins::GameMode {
+    use vanadite_plugins::GameMode as M;
+    match mode {
+        GameMode::Survival => M::Survival,
+        GameMode::Creative => M::Creative,
+        GameMode::Adventure => M::Adventure,
+        GameMode::Spectator => M::Spectator,
+    }
+}
+
+fn game_mode(mode: vanadite_plugins::GameMode) -> GameMode {
+    use vanadite_plugins::GameMode as M;
+    match mode {
+        M::Survival => GameMode::Survival,
+        M::Creative => GameMode::Creative,
+        M::Adventure => GameMode::Adventure,
+        M::Spectator => GameMode::Spectator,
+    }
+}
+
+pub(super) fn plugin_player(p: &Player) -> vanadite_plugins::Player {
+    vanadite_plugins::Player {
+        id: p.profile.id.to_hyphenated(),
+        name: p.profile.name.clone(),
+        position: Vec3 {
+            x: p.pos.0,
+            y: p.pos.1,
+            z: p.pos.2,
+        },
+        yaw: p.rot.0,
+        pitch: p.rot.1,
+        game_mode: plugin_mode(p.game_mode),
+    }
+}
+
+impl Game {
+    /// Refreshes what plugins see. Cheap enough to do before every batch of calls.
+    fn plugin_snapshot(&mut self) -> Option<&mut PluginHost> {
+        let snapshot = Snapshot {
+            players: self
+                .players
+                .iter()
+                .filter(|p| p.removed.is_none())
+                .map(plugin_player)
+                .collect(),
+            game_time: self.level.game_time.max(0) as u64,
+            day_time: self.level.day_time.rem_euclid(24000) as u64,
+        };
+        let host = self.plugins.as_mut().filter(|h| !h.is_empty())?;
+        host.set_snapshot(snapshot);
+        Some(host)
+    }
+
+    pub(super) fn plugins_tick(&mut self) {
+        let time = self.level.game_time.max(0) as u64;
+        if let Some(host) = self.plugin_snapshot() {
+            let actions = host.run_tasks(time);
+            self.apply_plugin_actions(actions);
+        }
+    }
+
+    pub(super) fn plugins_join(&mut self, i: usize) {
+        let player = plugin_player(&self.players[i]);
+        if let Some(host) = self.plugin_snapshot() {
+            let actions = host.player_join(&player);
+            self.apply_plugin_actions(actions);
+        }
+    }
+
+    pub(super) fn plugins_quit(&mut self, gone: &[Player]) {
+        let gone: Vec<_> = gone.iter().map(plugin_player).collect();
+        if let Some(host) = self.plugin_snapshot() {
+            let mut actions = Vec::new();
+            for p in &gone {
+                actions.extend(host.player_quit(p));
+            }
+            self.apply_plugin_actions(actions);
+        }
+    }
+
+    /// Broadcasts a chat message unless a plugin cancels it.
+    pub(super) fn chat(&mut self, entity_id: i32, message: String) {
+        let Some(i) = self.players.iter().position(|p| p.entity_id == entity_id) else {
+            return;
+        };
+        let player = plugin_player(&self.players[i]);
+        let name = player.name.clone();
+        if let Some(host) = self.plugin_snapshot() {
+            let (allowed, actions) = host.chat(&player, &message);
+            self.apply_plugin_actions(actions);
+            if !allowed {
+                tracing::info!(target: "chat", "<{name}> {message} (cancelled by a plugin)");
+                return;
+            }
+        }
+        let text = Text::plain(format!("<{name}> {message}"));
+        tracing::info!(target: "chat", "{}", text.to_plain());
+        self.broadcast(&p::SystemChat {
+            content: text.into(),
+            overlay: false,
+        });
+    }
+
+    /// Lets plugins veto a block a player changed; returns the state to broadcast.
+    pub(super) fn check_player_block(&mut self, change: PlayerBlock) -> vanadite_data::BlockState {
+        let Some(i) = self
+            .players
+            .iter()
+            .position(|p| p.entity_id == change.entity_id)
+        else {
+            return change.new;
+        };
+        let player = plugin_player(&self.players[i]);
+        let pos = PluginPos {
+            x: change.pos.x,
+            y: change.pos.y,
+            z: change.pos.z,
+        };
+        let Some(host) = self.plugin_snapshot() else {
+            return change.new;
+        };
+        let (allowed, actions) = if change.new.is_air() {
+            host.block_break(&player, pos, &change.old.to_canonical_string())
+        } else {
+            host.block_place(&player, pos, &change.new.to_canonical_string())
+        };
+        self.apply_plugin_actions(actions);
+        if allowed {
+            return change.new;
+        }
+        // Undo the change unless something else already replaced the block.
+        if self.world.block(change.pos) == Some(change.new) {
+            self.world.set_block(change.pos, change.old);
+        }
+        let actual = self.world.block(change.pos).unwrap_or(change.old);
+        if let Some(i) = self
+            .players
+            .iter()
+            .position(|p| p.entity_id == change.entity_id)
+        {
+            self.players[i].send(&p::BlockUpdate {
+                pos: Position::new(change.pos.x, change.pos.y, change.pos.z),
+                state: VarInt(actual.0 as i32),
+            });
+            self.players[i].send_inventory();
+        }
+        actual
+    }
+
+    fn player_index(&self, id: &str) -> Option<usize> {
+        self.players
+            .iter()
+            .position(|p| p.removed.is_none() && p.profile.id.to_hyphenated() == id)
+    }
+
+    pub(super) fn apply_plugin_actions(&mut self, actions: Vec<Action>) {
+        for action in actions {
+            match action {
+                Action::SendMessage { player, message } => {
+                    if let Some(i) = self.player_index(&player) {
+                        self.players[i].send(&p::SystemChat {
+                            content: Text::plain(message).into(),
+                            overlay: false,
+                        });
+                    }
+                }
+                Action::ActionBar { player, message } => {
+                    if let Some(i) = self.player_index(&player) {
+                        self.players[i].send(&p::SystemChat {
+                            content: Text::plain(message).into(),
+                            overlay: true,
+                        });
+                    }
+                }
+                Action::Broadcast(message) => {
+                    tracing::info!(target: "chat", "{message}");
+                    self.broadcast(&p::SystemChat {
+                        content: Text::plain(message).into(),
+                        overlay: false,
+                    });
+                }
+                Action::Teleport { player, position } => {
+                    if let Some(i) = self.player_index(&player) {
+                        let rot = self.players[i].rot;
+                        self.players[i].teleport((position.x, position.y, position.z), rot);
+                    }
+                }
+                Action::SetGameMode { player, mode } => {
+                    if let Some(i) = self.player_index(&player) {
+                        self.change_game_mode(i, game_mode(mode));
+                    }
+                }
+                Action::Kick { player, reason } => {
+                    if let Some(i) = self.player_index(&player) {
+                        self.players[i].kick(Text::plain(reason));
+                    }
+                }
+                Action::SetBlock { position, state } => {
+                    let Some(state) = vanadite_data::BlockState::from_canonical_string(&state)
+                    else {
+                        continue;
+                    };
+                    let pos = BlockPos::new(position.x, position.y, position.z);
+                    if self.world.set_block(pos, state).is_some() {
+                        self.broadcast_block(pos, state);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn broadcast_block(&mut self, pos: BlockPos, state: vanadite_data::BlockState) {
+        let packet = p::BlockUpdate {
+            pos: Position::new(pos.x, pos.y, pos.z),
+            state: VarInt(state.0 as i32),
+        };
+        let chunk = pos.chunk();
+        for player in self
+            .players
+            .iter_mut()
+            .filter(|pl| pl.loaded.contains(&chunk))
+        {
+            player.send(&packet);
+        }
+    }
+
+    /// Runs a plugin command if a plugin owns `name`. Returns the lines for the sender.
+    pub(super) fn plugin_command(
+        &mut self,
+        sender: Option<i32>,
+        name: &str,
+        args: &[String],
+    ) -> Option<Vec<String>> {
+        let player = sender
+            .and_then(|id| self.players.iter().find(|p| p.entity_id == id))
+            .map(plugin_player);
+        let host = self.plugin_snapshot()?;
+        let (lines, actions) = host.command(player.as_ref(), name, args)?;
+        self.apply_plugin_actions(actions);
+        Some(lines)
+    }
+
+    pub(super) fn plugins_shutdown(&mut self) {
+        if let Some(host) = self.plugin_snapshot() {
+            let actions = host.disable_all();
+            self.apply_plugin_actions(actions);
+        }
+    }
+}

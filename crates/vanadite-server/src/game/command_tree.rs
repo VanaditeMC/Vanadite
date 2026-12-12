@@ -18,6 +18,8 @@ pub enum Arg {
     },
     /// One word without spaces.
     Word,
+    /// The rest of the line.
+    Greedy,
     /// A player name or selector resolved to profiles (also offline players).
     GameProfile,
     GameMode,
@@ -39,6 +41,7 @@ impl Arg {
             Arg::Entity { .. } => "minecraft:entity",
             Arg::Integer { .. } => "minecraft:integer",
             Arg::Word => "minecraft:word",
+            Arg::Greedy => "minecraft:greedy_string",
             Arg::GameProfile => "minecraft:game_profile",
             Arg::GameMode => "minecraft:gamemode",
             Arg::Vec3 => "minecraft:vec3",
@@ -72,7 +75,12 @@ impl Arg {
             Arg::Time { min } => bounds(&mut out, Some(min), None),
             // Whether coordinates are centred on blocks; vanilla teleport uses `true`.
             Arg::Vec3 => out.push(1),
-            Arg::Word | Arg::GameProfile | Arg::GameMode | Arg::Item | Arg::Message => {}
+            Arg::Word
+            | Arg::Greedy
+            | Arg::GameProfile
+            | Arg::GameMode
+            | Arg::Item
+            | Arg::Message => {}
         }
         out
     }
@@ -205,6 +213,7 @@ mod tests {
             [0x18, 0x03, 0, 0, 0, 1, 0, 0, 0, 0x40]
         );
         assert_eq!(Arg::Word.encode(), [0x3e]);
+        assert_eq!(Arg::Greedy.encode(), [0x14]);
         assert_eq!(Arg::GameProfile.encode(), [0x12]);
         assert_eq!(Arg::GameMode.encode(), [0x13]);
         assert_eq!(Arg::Vec3.encode(), [0x3d, 0x01]);

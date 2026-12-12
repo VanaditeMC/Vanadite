@@ -15,6 +15,41 @@ pub struct Config {
     pub world: WorldSection,
     pub threads: ThreadSection,
     pub proxy: ProxySection,
+    pub plugins: PluginsSection,
+}
+
+/// WebAssembly plugins.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PluginsSection {
+    pub enabled: bool,
+    /// Directory with `*.wasm` plugins, relative to the server directory.
+    pub directory: String,
+    pub memory_limit_mb: u32,
+    pub call_timeout_ms: u32,
+    /// Extra permissions per plugin file name (without `.wasm`).
+    pub grants: std::collections::BTreeMap<String, PluginGrant>,
+}
+
+impl Default for PluginsSection {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            directory: "plugins".into(),
+            memory_limit_mb: 64,
+            call_timeout_ms: 50,
+            grants: Default::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PluginGrant {
+    /// Read and write access to `<plugins>/<name>/`, seen by the plugin as `/data`.
+    pub filesystem: bool,
+    /// Network access (TCP, UDP and DNS) to any address.
+    pub network: bool,
 }
 
 /// How players reach the server.
@@ -244,6 +279,18 @@ mode = "none"
 # Shared forwarding secret, at least 32 characters; must match the proxy configuration.
 # The environment variables VANADITE_PROXY_MODE and VANADITE_PROXY_SECRET take precedence.
 secret = ""
+
+[plugins]
+# WebAssembly plugins (`*.wasm`) are loaded from this directory on start.
+enabled = true
+directory = "plugins"
+# Limits per plugin. A plugin that exceeds them is disabled.
+memory_limit_mb = 64
+call_timeout_ms = 50
+# Plugins get no file or network access unless granted here, per file name:
+# [plugins.grants.my-plugin]
+# filesystem = true   # read and write plugins/my-plugin/ (seen as /data)
+# network = true
 "#;
 
 #[derive(Debug, thiserror::Error)]
@@ -332,6 +379,19 @@ impl Config {
             return Err(invalid(
                 "server.simulation_distance",
                 "must be between 2 and 32",
+            ));
+        }
+        let pl = &self.plugins;
+        if !(1..=4096).contains(&pl.memory_limit_mb) {
+            return Err(invalid(
+                "plugins.memory_limit_mb",
+                "must be between 1 and 4096",
+            ));
+        }
+        if !(1..=10_000).contains(&pl.call_timeout_ms) {
+            return Err(invalid(
+                "plugins.call_timeout_ms",
+                "must be between 1 and 10000",
             ));
         }
         if s.max_players == 0 || s.max_players > 100_000 {

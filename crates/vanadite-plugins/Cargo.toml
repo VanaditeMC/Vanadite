@@ -1,0 +1,22 @@
+[package]
+name = "vanadite-plugins"
+description = "WebAssembly component plugin host for Vanadite"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+tracing = "0.1.44"
+wasmtime = { version = "51.0.1", default-features = false, features = ["anyhow", "cranelift", "component-model", "runtime", "std", "parallel-compilation"] }
+wasmtime-wasi = { version = "51.0.1", default-features = false }
+
+[dev-dependencies]
+tempfile = "3.27.0"

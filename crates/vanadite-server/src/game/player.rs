@@ -45,11 +45,23 @@ pub struct TickCtx<'a> {
 #[derive(Debug, Default)]
 pub struct Outbox {
     pub block_changes: Vec<(BlockPos, BlockState)>,
-    pub chat: Vec<Text>,
+    /// Blocks broken or placed by players, checked by plugins before they are broadcast.
+    pub player_blocks: Vec<PlayerBlock>,
+    /// Chat messages: (entity id, message).
+    pub chat: Vec<(i32, String)>,
     pub commands: Vec<(i32, String)>,
     pub chunk_requests: Vec<ChunkPos>,
     /// Game mode switches requested with F3+F4: (entity id, game mode).
     pub game_mode_requests: Vec<(i32, GameMode)>,
+}
+
+/// A block a player changed this tick.
+#[derive(Debug, Clone, Copy)]
+pub struct PlayerBlock {
+    pub entity_id: i32,
+    pub pos: BlockPos,
+    pub old: BlockState,
+    pub new: BlockState,
 }
 
 #[derive(Debug)]
@@ -483,8 +495,7 @@ impl Player {
             Inbound::Chat(message) => {
                 let message: String = message.chars().filter(|c| !c.is_control()).collect();
                 if !message.trim().is_empty() {
-                    out.chat
-                        .push(Text::plain(format!("<{}> {}", self.profile.name, message)));
+                    out.chat.push((self.entity_id, message));
                 }
             }
             Inbound::Command(command) => out.commands.push((self.entity_id, command)),
@@ -647,8 +658,15 @@ impl Player {
                 && current.is_some_and(|s| {
                     !s.is_air() && (self.game_mode == GameMode::Creative || !unbreakable(s))
                 });
-            if allowed && ctx.world.set_block(bp, BlockState::AIR).is_some() {
-                out.block_changes.push((bp, BlockState::AIR));
+            if let Some(old) = current.filter(|_| allowed)
+                && ctx.world.set_block(bp, BlockState::AIR).is_some()
+            {
+                out.player_blocks.push(PlayerBlock {
+                    entity_id: self.entity_id,
+                    pos: bp,
+                    old,
+                    new: BlockState::AIR,
+                });
             } else if let Some(actual) = current {
                 self.send(&p::BlockUpdate {
                     pos: a.pos,
@@ -713,14 +731,19 @@ impl Player {
         if !self.in_reach(target) || !self.loaded.contains(&bp.chunk()) || self.intersects(bp) {
             return false;
         }
-        match ctx.world.block(bp) {
-            Some(existing) if replaceable(existing) => {}
+        let old = match ctx.world.block(bp) {
+            Some(existing) if replaceable(existing) => existing,
             _ => return false,
-        }
+        };
         if ctx.world.set_block(bp, state).is_none() {
             return false;
         }
-        out.block_changes.push((bp, state));
+        out.player_blocks.push(PlayerBlock {
+            entity_id: self.entity_id,
+            pos: bp,
+            old,
+            new: state,
+        });
         if u.hand.0 == 0 {
             self.look.swing = true;
         }

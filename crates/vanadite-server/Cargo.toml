@@ -28,10 +28,12 @@ tracing = "0.1.44"
 ureq = { version = "3.6.0", default-features = false, features = ["rustls"] }
 vanadite-data = { version = "0.1.0-dev", path = "../vanadite-data" }
 vanadite-packets = { version = "0.1.0-dev", path = "../vanadite-packets" }
+vanadite-plugins = { version = "0.1.0-dev", path = "../vanadite-plugins" }
 vanadite-protocol = { version = "0.1.0-dev", path = "../vanadite-protocol" }
 vanadite-vwf = { version = "0.1.0-dev", path = "../vanadite-vwf" }
 vanadite-world = { version = "0.1.0-dev", path = "../vanadite-world" }
 
 [dev-dependencies]
 tempfile = "3.27.0"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
 vanadite-testclient = { path = "../vanadite-testclient" }

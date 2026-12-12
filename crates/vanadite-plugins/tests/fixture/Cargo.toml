@@ -1,0 +1,20 @@
+# Test plugin built by the plugin host's integration tests (not part of the workspace).
+[package]
+name = "vanadite-test-plugin"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-only"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "0.64.1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+
+[workspace]

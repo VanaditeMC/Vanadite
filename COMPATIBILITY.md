@@ -75,5 +75,5 @@ client.
 | TOML configuration | 🟡 | Defaults are generated when the file is missing. Unknown keys and invalid values are rejected with the key name. |
 | Console, TPS/MSPT, region statistics | 🟡 | CPU and RAM usage are not shown yet. |
 | Crash reports | 🟡 | Written on panic. After a crash, loaded chunks get an emergency save. |
-| Plugins (WASM) | ⚪ | Planned (phase 4). |
+| Plugins (WASM) | 🟡 | WebAssembly components (API 0.1.0, see [docs/plugins.md](docs/plugins.md)) with events for join, quit, chat and block changes, commands with tab completion, permissions and scheduled tasks. Memory and call time limits and the file sandbox are tested with a real plugin, as is a plugin inside a running server. The API is small and not stable yet; no plugin reloading. |
 | Performance targets (players, TPS) | ⚪ | Not measured yet. No performance claims are made. |

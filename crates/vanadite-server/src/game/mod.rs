@@ -7,6 +7,7 @@ mod entities;
 pub mod io;
 pub mod metrics;
 pub mod player;
+pub mod plugins;
 mod storage;
 
 use std::collections::HashSet;
@@ -48,6 +49,8 @@ pub struct GameSetup {
     pub chunk_pool: Arc<rayon::ThreadPool>,
     /// Server directory (access lists live here).
     pub base_dir: std::path::PathBuf,
+    /// Loaded plugins, if plugins are enabled.
+    pub plugins: Option<vanadite_plugins::PluginHost>,
 }
 
 pub struct Game {
@@ -79,6 +82,7 @@ pub struct Game {
     /// Players that joined at some point, by lower-case name.
     known_players: std::collections::HashMap<String, (vanadite_protocol::Uuid, String)>,
     base_dir: std::path::PathBuf,
+    plugins: Option<vanadite_plugins::PluginHost>,
     last_autosave: Instant,
     last_unload: Instant,
     stop: bool,
@@ -115,6 +119,7 @@ impl Game {
             default_game_mode: setup.shared.config.server.default_game_mode,
             known_players: commands::known_players(setup.vwf.saved_players()),
             base_dir: setup.base_dir,
+            plugins: setup.plugins,
             shared: setup.shared,
             world: setup.world,
             vwf: setup.vwf,
@@ -179,6 +184,7 @@ impl Game {
             self.join(np, now);
         }
         self.collect_chunk_results();
+        self.plugins_tick();
         self.tick_regions(now);
         self.remove_disconnected();
 
@@ -259,12 +265,12 @@ impl Game {
                 }
             }
         }
-        for text in out.chat {
-            tracing::info!(target: "chat", "{}", text.to_plain());
-            self.broadcast(&p::SystemChat {
-                content: text.into(),
-                overlay: false,
-            });
+        for change in out.player_blocks {
+            let state = self.check_player_block(change);
+            self.broadcast_block(change.pos, state);
+        }
+        for (entity_id, message) in out.chat {
+            self.chat(entity_id, message);
         }
         for (entity_id, command) in out.commands {
             self.player_command(entity_id, &command);
@@ -476,6 +482,7 @@ impl Game {
         self.send_command_tree(i);
         let time = self.time_packet();
         self.players[i].send(&time);
+        self.plugins_join(i);
         self.update_online();
     }
 
@@ -513,6 +520,7 @@ impl Game {
             .into_iter()
             .partition(|p| p.removed.is_some());
         self.players = stay;
+        self.plugins_quit(&gone);
         let mut data = Vec::new();
         for p in &gone {
             tracing::info!(
@@ -575,6 +583,7 @@ impl Game {
 
     fn shutdown(mut self) {
         tracing::info!("Stopping server: disconnecting players and saving the world");
+        self.plugins_shutdown();
         for p in &mut self.players {
             p.kick(Text::plain("Server closed"));
         }

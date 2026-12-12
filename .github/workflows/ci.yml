@@ -64,6 +64,9 @@ jobs:
           name: vanadite-data
           path: data/generated/
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          # The plugin tests build a test plugin for this target.
+          targets: wasm32-wasip2
       - run: cargo test --workspace
 
   licenses:

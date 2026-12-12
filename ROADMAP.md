@@ -36,7 +36,7 @@ world generation, the remaining vanilla commands and selector arguments.
 
 ## Phase 4: Extensibility and interoperability
 
-WASM component plugins with Wasmtime and WIT, the Vanadite SDK, and Anvil import/export with a converter that never overwrites source worlds.
+WASM component plugins with Wasmtime and WIT and the Vanadite SDK (first version done: API 0.1.0), and Anvil import/export with a converter that never overwrites source worlds.
 
 ## Phase 5: Distribution and performance
 

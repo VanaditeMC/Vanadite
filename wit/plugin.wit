@@ -1,0 +1,139 @@
+// Vanadite plugin API. Plugins are WebAssembly components that target the `plugin` world.
+//
+// Versioning: the package version is the API version. Additions that keep existing plugins
+// working raise the minor version; anything else raises the major version. A server loads
+// plugins built for the same major version and the same or an older minor version.
+package vanadite:plugin@0.1.0;
+
+interface types {
+    /// Hyphenated UUID of a player, such as `069a79f4-44e9-4726-a5be-fca90e38aaf5`.
+    type player-id = string;
+
+    record vec3 {
+        x: f64,
+        y: f64,
+        z: f64,
+    }
+
+    record block-pos {
+        x: s32,
+        y: s32,
+        z: s32,
+    }
+
+    enum game-mode {
+        survival,
+        creative,
+        adventure,
+        spectator,
+    }
+
+    record player {
+        id: player-id,
+        name: string,
+        position: vec3,
+        /// Yaw and pitch in degrees.
+        yaw: f32,
+        pitch: f32,
+        game-mode: game-mode,
+    }
+
+    enum log-level {
+        trace,
+        debug,
+        info,
+        warn,
+        error,
+    }
+
+    /// Information a plugin gives about itself when it is loaded.
+    record plugin-info {
+        /// Lower-case identifier: letters, digits, `-` and `_`. Also names the data directory.
+        id: string,
+        name: string,
+        version: string,
+        authors: list<string>,
+        description: string,
+    }
+
+    /// A command a plugin adds.
+    record command-spec {
+        name: string,
+        aliases: list<string>,
+        description: string,
+        usage: string,
+        /// Permission node; players need it (or an operator level of at least `level`).
+        permission: string,
+        level: u8,
+    }
+}
+
+/// What a plugin can ask the server. Changes to the game (messages, teleports, blocks...) are
+/// queued and carried out in order right after the plugin's callback returns.
+interface server {
+    use types.{player-id, vec3, block-pos, game-mode, player, log-level, command-spec};
+
+    /// Writes to the server log, prefixed with the plugin's name.
+    log: func(level: log-level, message: string);
+
+    /// Adds a command. Only allowed while the plugin is being enabled.
+    register-command: func(spec: command-spec) -> result<_, string>;
+
+    /// Runs `on-task` after `delay` ticks, then every `period` ticks if `period` is not zero.
+    /// Returns the task id.
+    schedule: func(delay: u32, period: u32) -> u32;
+    cancel-task: func(task: u32);
+
+    /// Players online right now.
+    players: func() -> list<player>;
+    /// A player by name (case-insensitive) or id.
+    find-player: func(name-or-id: string) -> option<player>;
+    /// Whether a player has a permission node, falling back to `level`.
+    has-permission: func(player: player-id, node: string, level: u8) -> bool;
+
+    /// Sends a chat message to one player.
+    send-message: func(player: player-id, message: string);
+    /// Sends a chat message to everyone and the console.
+    broadcast: func(message: string);
+    /// Shows a message above a player's hotbar.
+    send-action-bar: func(player: player-id, message: string);
+    teleport: func(player: player-id, position: vec3);
+    set-game-mode: func(player: player-id, mode: game-mode);
+    kick: func(player: player-id, reason: string);
+
+    /// Block state at a position in the overworld, such as `minecraft:oak_log[axis=y]`, or none
+    /// when that chunk is not loaded.
+    get-block: func(position: block-pos) -> option<string>;
+    /// Changes a block in a loaded chunk. Fails for unknown states.
+    set-block: func(position: block-pos, state: string) -> result<_, string>;
+
+    /// Ticks since the world was created, and the time of day (0 to 23999).
+    game-time: func() -> u64;
+    day-time: func() -> u64;
+}
+
+world plugin {
+    import server;
+    use types.{player, block-pos, plugin-info};
+
+    /// Called once after loading, before `enable`.
+    export info: func() -> plugin-info;
+    /// Called when the plugin starts. Register commands and schedule tasks here.
+    export enable: func() -> result<_, string>;
+    /// Called when the server stops or the plugin is unloaded.
+    export disable: func();
+
+    export on-player-join: func(player: player);
+    export on-player-quit: func(player: player);
+    /// Return false to cancel the message.
+    export on-chat: func(player: player, message: string) -> bool;
+    /// Return false to cancel; the block is restored.
+    export on-block-break: func(player: player, position: block-pos, block: string) -> bool;
+    /// Return false to cancel; the block is removed again.
+    export on-block-place: func(player: player, position: block-pos, block: string) -> bool;
+    /// One of the plugin's commands was run. `sender` is none for the console.
+    /// Returns the lines to show to the sender.
+    export on-command: func(sender: option<player>, command: string, args: list<string>) -> list<string>;
+    /// A scheduled task is due.
+    export on-task: func(task: u32);
+}

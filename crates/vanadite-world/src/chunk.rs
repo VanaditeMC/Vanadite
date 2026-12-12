@@ -373,7 +373,11 @@ fn sky_filter(state: BlockState) -> Filter {
             .map(|id| {
                 let s = BlockState(id);
                 let name = s.block().name.trim_start_matches("minecraft:");
-                if s.fluid() == Fluid::Water || name.ends_with("leaves") || name == "ice" || name == "frosted_ice" {
+                if s.fluid() == Fluid::Water
+                    || name.ends_with("leaves")
+                    || name == "ice"
+                    || name == "frosted_ice"
+                {
                     Filter::Dim
                 } else if is_clear(name) {
                     Filter::Clear

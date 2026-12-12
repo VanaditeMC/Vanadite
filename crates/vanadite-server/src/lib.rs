@@ -263,6 +263,37 @@ pub fn start(config: Config, base_dir: &Path) -> anyhow::Result<RunningServer> {
         }
     });
 
+    let plugins = if config.plugins.enabled {
+        let pc = &config.plugins;
+        let host_config = vanadite_plugins::HostConfig {
+            directory: base_dir.join(&pc.directory),
+            memory_limit_bytes: pc.memory_limit_mb as usize * 1024 * 1024,
+            call_timeout: Duration::from_millis(u64::from(pc.call_timeout_ms)),
+            grants: pc
+                .grants
+                .iter()
+                .map(|(k, g)| {
+                    (
+                        k.clone(),
+                        vanadite_plugins::Grant {
+                            filesystem: g.filesystem,
+                            network: g.network,
+                        },
+                    )
+                })
+                .collect(),
+        };
+        let view = Arc::new(game::plugins::PluginView {
+            shared: shared.clone(),
+            world: world.clone(),
+        });
+        let mut host = vanadite_plugins::PluginHost::new(host_config, view)?;
+        host.load_all()?;
+        Some(host)
+    } else {
+        None
+    };
+
     let game = Game::new(GameSetup {
         shared: shared.clone(),
         world: world.clone(),
@@ -273,6 +304,7 @@ pub fn start(config: Config, base_dir: &Path) -> anyhow::Result<RunningServer> {
         executor,
         chunk_pool,
         base_dir: base_dir.to_path_buf(),
+        plugins,
     })?;
     let game_thread = std::thread::Builder::new()
         .name("vanadite-tick".into())
