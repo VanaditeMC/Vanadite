@@ -1,6 +1,7 @@
 //! Login state.
 //!
-//! Since 26.4 encryption and compression are switched on through "connection options":
+//! Since 26.4 the key exchange uses X25519 (see `KeyRequest` and `KeyResponse`), and
+//! encryption and compression are switched on through "connection options":
 //! after a successful key exchange the server sends `ApplyOptions(ENCRYPTION)` and enables the
 //! cipher once the client answers with `OptionsApplied`; compression is announced by the
 //! `options` byte of `LoginFinished` and takes effect from `LoginAcknowledged` on.
@@ -18,16 +19,20 @@ pub mod options {
 }
 
 packet!(Hello = sb::HELLO; { name: String, profile_id: Uuid });
-packet!(KeyResponse = sb::KEY; { shared_secret: ByteArray, verify_token: ByteArray });
+packet!(
+    /// The client's X25519 public key (X.509 encoded) and the HMAC-SHA256 integrity digest of the
+    /// key exchange.
+    KeyResponse = sb::KEY; { public_key: ByteArray, signature: [u8; 32] });
 packet!(OptionsApplied = sb::OPTIONS_APPLIED; {});
 packet!(LoginAcknowledged = sb::LOGIN_ACKNOWLEDGED; {});
 
 packet!(
-    /// Encryption request.
+    /// Starts the key exchange: a per-connection salt, the server's name in the exchange, its
+    /// X25519 public key (X.509 encoded) and whether the client must authenticate with Mojang.
     KeyRequest = cb::KEY; {
+    salt: i64,
     server_id: String,
     public_key: ByteArray,
-    verify_token: ByteArray,
     should_authenticate: bool,
 });
 packet!(ApplyOptions = cb::APPLY_OPTIONS; { options: u8 });
@@ -49,13 +54,13 @@ mod tests {
             profile_id: Uuid(42),
         });
         crate::round_trip(&KeyResponse {
-            shared_secret: ByteArray(vec![1; 128]),
-            verify_token: ByteArray(vec![2; 128]),
+            public_key: ByteArray(vec![1; 44]),
+            signature: [2; 32],
         });
         crate::round_trip(&KeyRequest {
-            server_id: String::new(),
-            public_key: ByteArray(vec![3; 162]),
-            verify_token: ByteArray(vec![4; 4]),
+            salt: -5,
+            server_id: "server".into(),
+            public_key: ByteArray(vec![3; 44]),
             should_authenticate: true,
         });
         crate::round_trip(&ApplyOptions {

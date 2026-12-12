@@ -9,7 +9,6 @@ use vanadite_packets::Packet;
 use vanadite_packets::configuration::{RegistryData, RegistryEntry, RegistryTags, UpdateTags};
 use vanadite_protocol::{Uuid, VarInt};
 
-use crate::auth::ServerKey;
 use crate::config::Config;
 use crate::game::io::NewPlayer;
 
@@ -18,8 +17,6 @@ const BUILTIN_FAVICON: &[u8] = include_bytes!("../assets/favicon.png");
 #[derive(Debug)]
 pub struct Shared {
     pub config: Config,
-    /// `None` in offline mode.
-    pub key: Option<ServerKey>,
     pub session_id: Uuid,
     pub online: AtomicUsize,
     /// Names and ids shown in the server list sample.
@@ -32,12 +29,7 @@ pub struct Shared {
 }
 
 impl Shared {
-    pub fn new(
-        config: Config,
-        key: Option<ServerKey>,
-        joins: mpsc::Sender<NewPlayer>,
-        icon: Option<Vec<u8>>,
-    ) -> Self {
+    pub fn new(config: Config, joins: mpsc::Sender<NewPlayer>, icon: Option<Vec<u8>>) -> Self {
         let icon = icon.unwrap_or_else(|| BUILTIN_FAVICON.to_vec());
         let favicon = Some(format!(
             "data:image/png;base64,{}",
@@ -45,7 +37,6 @@ impl Shared {
         ));
         Self {
             config,
-            key,
             session_id: Uuid::from_random_bytes(crate::auth::random_bytes::<16>()),
             online: AtomicUsize::new(0),
             sample: RwLock::new(Vec::new()),
@@ -147,7 +138,7 @@ mod tests {
     #[test]
     fn status_json_has_required_fields() {
         let (tx, _rx) = mpsc::channel();
-        let s = Shared::new(Config::default(), None, tx, None);
+        let s = Shared::new(Config::default(), tx, None);
         let v: serde_json::Value = serde_json::from_str(&s.status_json()).expect("json");
         assert_eq!(v["version"]["protocol"], vanadite_data::PROTOCOL_VERSION);
         assert_eq!(v["players"]["max"], 20);

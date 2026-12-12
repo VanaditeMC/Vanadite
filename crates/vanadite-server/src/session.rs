@@ -18,6 +18,7 @@ use vanadite_protocol::{ProtocolError, VarInt};
 
 use crate::auth;
 use crate::game::io::{Inbound, NewPlayer, Outbound, PlayerSink, decode_play};
+use crate::key_exchange::{self, ServerExchange};
 use crate::net::{Conn, ConnReader, ConnWriter, NetError};
 use crate::shared::Shared;
 
@@ -117,56 +118,48 @@ async fn login(
         return Ok(None);
     }
 
-    let profile = match &shared.key {
-        Some(key) => {
-            let verify_token = auth::random_bytes::<4>();
-            conn.send(&login::KeyRequest {
-                server_id: String::new(),
-                public_key: ByteArray(key.public_der().to_vec()),
-                verify_token: ByteArray(verify_token.to_vec()),
-                should_authenticate: true,
-            })
-            .await?;
-            let resp: login::KeyResponse =
-                expect(&conn.recv_timeout(LOGIN_TIMEOUT).await?, "login")?;
-            let secret = key.decrypt(&resp.shared_secret.0);
-            let token = key.decrypt(&resp.verify_token.0);
-            let (Some(secret), Some(token)) = (secret, token) else {
-                return Err(NetError::Rejected("could not decrypt key response".into()));
-            };
-            if token != verify_token {
-                return Err(NetError::Rejected("verify token mismatch".into()));
+    let profile = if shared.config.server.online_mode {
+        let exchange = ServerExchange::new(vanadite_data::PROTOCOL_VERSION)
+            .map_err(|e| NetError::Rejected(e.to_string()))?;
+        conn.send(&login::KeyRequest {
+            salt: exchange.salt(),
+            server_id: key_exchange::SERVER_NAME.to_string(),
+            public_key: ByteArray(exchange.public_key().to_vec()),
+            should_authenticate: true,
+        })
+        .await?;
+        let resp: login::KeyResponse = expect(&conn.recv_timeout(LOGIN_TIMEOUT).await?, "login")?;
+        let keys = exchange
+            .finish(&hello.name, &resp.public_key.0, &resp.signature)
+            .map_err(|e| NetError::Rejected(e.to_string()))?;
+        let name = hello.name.clone();
+        let server_id = keys.auth_digest.clone();
+        let result = tokio::task::spawn_blocking(move || auth::has_joined(&name, &server_id))
+            .await
+            .map_err(|e| NetError::Rejected(e.to_string()))?;
+        let profile = match result {
+            Ok(p) => p,
+            Err(e) => {
+                // Like vanilla, a failed check is reported before encryption is switched on.
+                tracing::info!(name = %hello.name, %peer, "login rejected: {e}");
+                disconnect_login(conn, &e.to_string()).await;
+                return Ok(None);
             }
-            let secret: [u8; 16] = secret
-                .try_into()
-                .map_err(|_| NetError::Rejected("shared secret must be 16 bytes".into()))?;
-            let hash = auth::server_hash("", &secret, key.public_der());
-            let name = hello.name.clone();
-            let result = tokio::task::spawn_blocking(move || auth::has_joined(&name, &hash))
-                .await
-                .map_err(|e| NetError::Rejected(e.to_string()))?;
-            // 26.4: the switch to encryption is negotiated with ApplyOptions / OptionsApplied.
-            conn.send(&login::ApplyOptions {
-                options: options::ENCRYPTION,
-            })
-            .await?;
-            let _: login::OptionsApplied =
-                expect(&conn.recv_timeout(LOGIN_TIMEOUT).await?, "login")?;
-            conn.enable_encryption(&secret);
-            match result {
-                Ok(p) => p,
-                Err(e) => {
-                    tracing::info!(name = %hello.name, %peer, "login rejected: {e}");
-                    disconnect_login(conn, &e.to_string()).await;
-                    return Ok(None);
-                }
-            }
-        }
-        None => GameProfile {
+        };
+        // 26.4: the switch to encryption is negotiated with ApplyOptions / OptionsApplied.
+        conn.send(&login::ApplyOptions {
+            options: options::ENCRYPTION,
+        })
+        .await?;
+        let _: login::OptionsApplied = expect(&conn.recv_timeout(LOGIN_TIMEOUT).await?, "login")?;
+        conn.enable_encryption(&keys);
+        profile
+    } else {
+        GameProfile {
             id: auth::offline_uuid(&hello.name),
             name: hello.name.clone(),
             properties: Vec::new(),
-        },
+        }
     };
 
     if shared.online.load(Ordering::Acquire) >= shared.config.server.max_players as usize {

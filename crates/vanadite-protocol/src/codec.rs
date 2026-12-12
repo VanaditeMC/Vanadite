@@ -131,6 +131,19 @@ macro_rules! be_number {
 }
 be_number!(i8, u8, i16, u16, i32, u32, i64, u64, f32, f64, u128);
 
+/// A fixed number of bytes without a length prefix.
+impl<const N: usize> Encode for [u8; N] {
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(self);
+    }
+}
+
+impl<const N: usize> Decode for [u8; N] {
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        r.array()
+    }
+}
+
 impl Encode for bool {
     fn encode(&self, out: &mut Vec<u8>) {
         out.push(u8::from(*self));

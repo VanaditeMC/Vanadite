@@ -4,6 +4,7 @@ pub mod auth;
 pub mod config;
 pub mod crash;
 pub mod game;
+pub mod key_exchange;
 pub mod net;
 pub mod session;
 pub mod shared;
@@ -203,15 +204,12 @@ pub fn start(config: Config, base_dir: &Path) -> anyhow::Result<RunningServer> {
         pregen.elapsed().as_millis()
     );
 
-    let key = if config.server.online_mode {
-        Some(auth::ServerKey::generate()?)
-    } else {
+    if !config.server.online_mode {
         tracing::warn!(
             "online_mode is false: players are not authenticated and can join with any name. \
              Only use this behind a trusted proxy or on a private network."
         );
-        None
-    };
+    }
     let icon = std::fs::read(base_dir.join("server-icon.png"))
         .ok()
         .filter(|b| {
@@ -224,7 +222,7 @@ pub fn start(config: Config, base_dir: &Path) -> anyhow::Result<RunningServer> {
 
     let (join_tx, join_rx) = mpsc::channel();
     let (cmd_tx, cmd_rx) = mpsc::channel();
-    let shared = Arc::new(Shared::new(config.clone(), key, join_tx, icon));
+    let shared = Arc::new(Shared::new(config.clone(), join_tx, icon));
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(threads(config.threads.network_workers))

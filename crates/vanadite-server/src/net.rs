@@ -8,6 +8,8 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use vanadite_packets::Packet;
 use vanadite_protocol::ProtocolError;
 use vanadite_protocol::crypto::Cfb8;
+
+use crate::key_exchange::SessionKeys;
 use vanadite_protocol::frame::{CompressionSettings, FrameDecoder, write_frame};
 
 #[derive(Debug, thiserror::Error)]
@@ -170,9 +172,9 @@ impl Conn {
 
     /// Enables AES/CFB8 in both directions. Bytes already buffered by the reader were received
     /// before the switch and stay plaintext.
-    pub fn enable_encryption(&mut self, secret: &[u8; 16]) {
-        self.reader.cipher = Some(Cfb8::decryptor(secret));
-        self.writer.cipher = Some(Cfb8::encryptor(secret));
+    pub fn enable_encryption(&mut self, keys: &SessionKeys) {
+        self.reader.cipher = Some(Cfb8::decryptor(&keys.inbound.key, &keys.inbound.iv));
+        self.writer.cipher = Some(Cfb8::encryptor(&keys.outbound.key, &keys.outbound.iv));
     }
 
     pub fn into_split(self) -> (ConnReader, ConnWriter) {

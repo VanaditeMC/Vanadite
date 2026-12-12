@@ -22,7 +22,7 @@ client.
 | --- | --- | --- |
 | Server list status and ping | 🟡 | Tested with the simulated client. MOTD is plain text. |
 | Protocol version check | 🟡 | Other versions get a disconnect message naming 26.4. Tested with the simulated client. |
-| Online mode (Mojang authentication, encryption) | 🟡 | RSA key exchange, session-server check and AES/CFB8 are unit-tested, and a live session-server request is tested. The full encrypted login has not yet been run with a real client. |
+| Online mode (Mojang authentication, encryption) | 🟡 | The 26.4 X25519/HKDF key exchange is unit-tested against reference values produced by the official implementation. AES/CFB8 and the session-server check are unit-tested, and a live session-server request is tested. The full encrypted login has not yet completed with a real client. |
 | Offline mode | 🟡 | Tested with the simulated client. Offline UUIDs match the common `OfflinePlayer:` scheme. |
 | Network compression | 🟡 | Tested with the simulated client. |
 | Configuration phase (registries, tags, features) | 🟡 | Registries are sent as references to the client's built-in `minecraft:core` pack. Clients without that pack are disconnected with a message. |

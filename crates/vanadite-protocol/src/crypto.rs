@@ -1,5 +1,5 @@
 //! AES-128 in CFB8 mode, the stream cipher used by the protocol after login encryption.
-//! The shared secret is used as both key and initial vector; each direction has its own state.
+//! Since 26.4 each direction has its own key and initial vector, both derived during login.
 
 use aes::Aes128;
 use aes::cipher::{BlockCipherEncrypt, KeyInit};
@@ -20,18 +20,18 @@ impl std::fmt::Debug for Cfb8 {
 }
 
 impl Cfb8 {
-    pub fn encryptor(secret: &[u8; 16]) -> Self {
-        Self::new(secret, false)
+    pub fn encryptor(key: &[u8; 16], iv: &[u8; 16]) -> Self {
+        Self::new(key, iv, false)
     }
 
-    pub fn decryptor(secret: &[u8; 16]) -> Self {
-        Self::new(secret, true)
+    pub fn decryptor(key: &[u8; 16], iv: &[u8; 16]) -> Self {
+        Self::new(key, iv, true)
     }
 
-    fn new(secret: &[u8; 16], decrypt: bool) -> Self {
+    fn new(key: &[u8; 16], iv: &[u8; 16], decrypt: bool) -> Self {
         Self {
-            cipher: Aes128::new(secret.into()),
-            register: *secret,
+            cipher: Aes128::new(key.into()),
+            register: *iv,
             decrypt,
         }
     }
@@ -60,11 +60,11 @@ mod tests {
         let secret = [0x42u8; 16];
         let plain: Vec<u8> = (0..1000u32).map(|i| (i * 31 % 251) as u8).collect();
         let mut data = plain.clone();
-        let mut enc = Cfb8::encryptor(&secret);
+        let mut enc = Cfb8::encryptor(&secret, &[7; 16]);
         enc.apply(&mut data[..10]);
         enc.apply(&mut data[10..]);
         assert_ne!(data, plain);
-        let mut dec = Cfb8::decryptor(&secret);
+        let mut dec = Cfb8::decryptor(&secret, &[7; 16]);
         for chunk in data.chunks_mut(7) {
             dec.apply(chunk);
         }

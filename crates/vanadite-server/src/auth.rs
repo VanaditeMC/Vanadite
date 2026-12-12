@@ -1,84 +1,21 @@
-//! Online-mode authentication: RSA key exchange and Mojang session verification.
+//! Online-mode authentication with Mojang's session server, offline UUIDs and name checks.
+//! The key exchange itself lives in [`crate::key_exchange`].
 
-use md5::Md5;
-use rsa::pkcs8::EncodePublicKey;
-use rsa::{Pkcs1v15Encrypt, RsaPrivateKey};
-use sha1::{Digest, Sha1};
+use md5::{Digest, Md5};
 use vanadite_packets::{GameProfile, ProfileProperty};
 use vanadite_protocol::Uuid;
 
 const SESSION_URL: &str = "https://sessionserver.mojang.com/session/minecraft/hasJoined";
 
-/// The server's RSA key pair for the login handshake (regenerated at every start, like vanilla).
-pub struct ServerKey {
-    private: RsaPrivateKey,
-    public_der: Vec<u8>,
-}
-
-impl std::fmt::Debug for ServerKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ServerKey(..)")
-    }
-}
-
-impl ServerKey {
-    pub fn generate() -> anyhow::Result<Self> {
-        let private = RsaPrivateKey::new(&mut rand_core::OsRng, 1024)?;
-        let public_der = private
-            .to_public_key()
-            .to_public_key_der()?
-            .as_bytes()
-            .to_vec();
-        Ok(Self {
-            private,
-            public_der,
-        })
-    }
-
-    pub fn public_der(&self) -> &[u8] {
-        &self.public_der
-    }
-
-    pub fn decrypt(&self, data: &[u8]) -> Option<Vec<u8>> {
-        self.private.decrypt(Pkcs1v15Encrypt, data).ok()
-    }
-}
-
-/// Random bytes from the operating system.
+/// Random bytes from the operating system's secure generator.
+///
+/// # Panics
+/// Panics if the system random number generator fails, which leaves no safe way to continue.
+#[allow(clippy::expect_used)]
 pub fn random_bytes<const N: usize>() -> [u8; N] {
-    use rand_core::RngCore;
     let mut b = [0u8; N];
-    rand_core::OsRng.fill_bytes(&mut b);
+    aws_lc_rs::rand::fill(&mut b).expect("the system random number generator failed");
     b
-}
-
-/// Minecraft's server hash: SHA-1 as a signed two's-complement hex number.
-pub fn server_hash(server_id: &str, secret: &[u8], public_der: &[u8]) -> String {
-    let mut h = Sha1::new();
-    h.update(server_id.as_bytes());
-    h.update(secret);
-    h.update(public_der);
-    let mut digest: [u8; 20] = h.finalize().into();
-    let negative = digest[0] & 0x80 != 0;
-    if negative {
-        let mut carry = true;
-        for b in digest.iter_mut().rev() {
-            *b = !*b;
-            if carry {
-                let (v, c) = b.overflowing_add(1);
-                *b = v;
-                carry = c;
-            }
-        }
-    }
-    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    let trimmed = hex.trim_start_matches('0');
-    let trimmed = if trimmed.is_empty() { "0" } else { trimmed };
-    if negative {
-        format!("-{trimmed}")
-    } else {
-        trimmed.to_string()
-    }
 }
 
 /// UUID used for a name in offline mode (compatible with other implementations).
@@ -173,23 +110,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn server_hash_matches_known_values() {
-        // Well-known reference values for SHA-1 of the bare names.
-        assert_eq!(
-            server_hash("Notch", &[], &[]),
-            "4ed1f46bbe04bc756bcb17c0c7ce3e4632f06a48"
-        );
-        assert_eq!(
-            server_hash("jeb_", &[], &[]),
-            "-7c9d5b0044c130109a5d7b5fb5c317c02b4e28c1"
-        );
-        assert_eq!(
-            server_hash("simon", &[], &[]),
-            "88e16a1019277b15d58faf0541e11910eb756f6"
-        );
-    }
-
-    #[test]
     fn offline_uuid_is_version_3() {
         let u = offline_uuid("Steve");
         assert_eq!(u.to_hyphenated().as_bytes()[14], b'3');
@@ -203,18 +123,6 @@ mod tests {
         assert!(!valid_name(""));
         assert!(!valid_name("seventeen_chars__"));
         assert!(!valid_name("bad name"));
-    }
-
-    #[test]
-    fn rsa_round_trip() {
-        let key = ServerKey::generate().expect("key");
-        let public = rsa::RsaPublicKey::from(&key.private);
-        let secret = random_bytes::<16>();
-        let enc = public
-            .encrypt(&mut rand_core::OsRng, Pkcs1v15Encrypt, &secret)
-            .expect("encrypt");
-        assert_eq!(key.decrypt(&enc).as_deref(), Some(&secret[..]));
-        assert!(key.public_der().len() > 100);
     }
 
     #[test]
