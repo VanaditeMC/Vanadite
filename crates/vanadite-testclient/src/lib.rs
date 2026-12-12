@@ -51,6 +51,8 @@ pub struct TestClient {
     pub op_level: Option<u8>,
     /// Number of command trees received.
     pub command_trees: u32,
+    /// How often the server restarted the configuration phase (for example a proxy switching servers).
+    pub reconfigurations: u32,
     /// Inventory slots set by the server: (item id, count).
     pub inventory: HashMap<i32, (i32, i32)>,
     /// Last game mode set by the server.
@@ -80,6 +82,7 @@ impl TestClient {
             entity_flags: HashMap::new(),
             op_level: None,
             command_trees: 0,
+            reconfigurations: 0,
             inventory: HashMap::new(),
             game_mode: None,
         })
@@ -205,6 +208,14 @@ impl TestClient {
                 other => bail!("unexpected login packet {other}"),
             }
         }
+        c.configure().await?;
+        Ok(c)
+    }
+
+    /// Runs the configuration phase until the play `login` packet, as after login or when the
+    /// server (or a proxy switching servers) restarts configuration.
+    async fn configure(&mut self) -> anyhow::Result<()> {
+        let c = self;
         c.send(&cfg::ClientInformation {
             info: ClientInformationData {
                 locale: "en_us".into(),
@@ -248,7 +259,7 @@ impl TestClient {
         }
         let login = p::Login::from_body(&r.body)?;
         c.entity_id = login.entity_id;
-        Ok(c)
+        Ok(())
     }
 
     /// Handles one play packet like a client would (keep-alive, teleports, chunk batches).
@@ -345,6 +356,19 @@ impl TestClient {
                 if g.event == p::game_event::CHANGE_GAME_MODE {
                     self.game_mode = Some(g.value as u8);
                 }
+            }
+            cb::START_CONFIGURATION => {
+                let mut out = Vec::new();
+                let mut payload = Vec::new();
+                vanadite_protocol::codec::write_var_int(
+                    &mut payload,
+                    ids::play::serverbound::CONFIGURATION_ACKNOWLEDGED,
+                );
+                write_frame(&mut out, &payload, self.compression);
+                self.stream.write_all(&out).await?;
+                self.chunks.clear();
+                self.configure().await?;
+                self.reconfigurations += 1;
             }
             cb::DISCONNECT => bail!("disconnected by server"),
             _ => {}

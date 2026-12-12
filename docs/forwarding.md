@@ -9,9 +9,14 @@ backend who each player is. Vanadite supports two forwarding protocols:
 | `vanarelay` | VanaRelay | `vanarelay:player_info` |
 | `velocity` | Velocity (modern forwarding) | `velocity:player_info` |
 
+The current VanaRelay development version speaks Velocity modern forwarding, so use
+`mode = "velocity"` with it. The `vanarelay` mode adds a per-connection challenge against
+replayed logins; it needs a VanaRelay version that implements the `vanarelay:player_info`
+channel.
+
 ```toml
 [proxy]
-mode = "vanarelay"
+mode = "velocity"
 secret = "at least 32 characters, identical on proxy and backend"
 ```
 
@@ -86,3 +91,16 @@ secret.
 
 New versions get a new version number. A backend requests the highest version it supports and a
 proxy answers with the highest version both sides support. Changes are recorded in an ADR.
+
+## Tested with VanaRelay
+
+Tested on 2026-12-12 with VanaRelay (development version, offline mode on an isolated test
+machine) in front of two Vanadite servers in `velocity` mode, using the test client's `join`
+example (`cargo run -p vanadite-testclient --example join -- <proxy address> <name> [commands]`):
+
+- Joining through the proxy works; the backend logs the forwarded name, UUID and address.
+- `/server <name>` moves the player to the second backend (configuration restart, new world).
+- A direct connection to a backend is refused.
+- A backend with a different secret refuses the login, and the proxy reports it.
+
+Not yet tested: a real Minecraft client through the proxy, and VanaRelay in online mode.

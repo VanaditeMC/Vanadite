@@ -27,7 +27,7 @@ client.
 | Network compression | 🟡 | Tested with the simulated client. |
 | Configuration phase (registries, tags, features) | 🟡 | Registries are sent as references to the client's built-in `minecraft:core` pack. Clients without that pack are disconnected with a message. |
 | Velocity modern forwarding | 🟡 | Server side of forwarding version 1. The signature check and the rejection of direct connections are unit-tested. Not yet tested with a real Velocity proxy. See [docs/forwarding.md](docs/forwarding.md). |
-| VanaRelay forwarding | 🟡 | Server side, with a challenge against replays. An integration test signs the answer like the proxy and checks that direct and wrongly signed logins are refused. Not yet tested with VanaRelay itself. |
+| VanaRelay forwarding | 🟡 | The current VanaRelay speaks Velocity modern forwarding, and Vanadite in `velocity` mode works behind it: join, server switching, refusal of direct connections and of a wrong secret were tested by hand with the test client (see [docs/forwarding.md](docs/forwarding.md)). The challenge-based `vanarelay` mode is integration-tested on the Vanadite side only; VanaRelay does not implement it yet. Not yet tested with a real client through the proxy. |
 | Transfer packets, cookies | ⚪ | |
 
 ## Playing
