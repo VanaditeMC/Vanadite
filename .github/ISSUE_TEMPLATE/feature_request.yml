@@ -1,0 +1,19 @@
+name: Feature request
+description: Suggest a feature or a missing vanilla mechanic
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What would you like Vanadite to do?
+    validations:
+      required: true
+  - type: textarea
+    id: vanilla
+    attributes:
+      label: Vanilla behaviour
+      description: If this is a vanilla mechanic, describe how it behaves in vanilla Minecraft.
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context

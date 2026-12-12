@@ -1,0 +1,118 @@
+# Vanadite
+
+Vanadite is an independent Minecraft: Java Edition server written in Rust. It is built
+for unmodified vanilla clients and does not fork or contain code from Mojang or any other
+server. It is designed around region-based multithreading from the start.
+
+> **Status: early development (pre-alpha).** You can start a server, join it with an
+> unmodified client, walk around a generated world, break and place blocks and chat.
+> Most game mechanics are still missing. See [COMPATIBILITY.md](COMPATIBILITY.md) for the
+> exact, tested state and [ROADMAP.md](ROADMAP.md) for what comes next. Do not use
+> Vanadite for worlds you care about yet.
+
+## Supported Minecraft version
+
+Vanadite targets only the **latest stable release**, determined from Mojang's official
+version manifest. This build targets **Minecraft 26.4 (protocol 778)**.
+
+## Features in this build
+
+- Server list status with MOTD, player count and icon.
+- Online mode with Mojang authentication and encryption (on by default). Offline mode can
+  be enabled for trusted setups.
+- Network compression.
+- Configuration phase with the vanilla registries and tags.
+- Joining the world, chunk streaming, movement, tab list and chat.
+- Breaking and placing blocks (creative mode; survival breaking is basic).
+- Vanadite's own world generator (hills, oceans, beaches; this is **not** vanilla terrain)
+  and a flat generator.
+- The Vanadite World Format (VWF, `.vnd`): crash-safe, checksummed and compressed chunk
+  storage. See the [specification](docs/vwf/SPEC.md).
+- Players are grouped into regions that are ticked in parallel on a worker pool.
+- Console commands, TPS/MSPT and region statistics, autosave, clean shutdown and crash
+  reports.
+
+## Running Vanadite
+
+Vanadite is a single executable with no runtime dependencies. No Java is needed.
+
+```sh
+./vanadite            # Windows: vanadite.exe
+```
+
+On first start Vanadite writes `vanadite.toml` with commented defaults and creates the
+world in `world/`. Join with your Minecraft client at `localhost` (default port 25565).
+
+Command-line options:
+
+| Option | Meaning |
+| --- | --- |
+| `--dir <directory>` | Server directory for the world, `server-icon.png` and crash reports (default: current directory) |
+| `--config <file>` | Configuration file (default: `vanadite.toml` in the server directory) |
+| `--version` | Print the version |
+
+Set the `RUST_LOG` environment variable to change log verbosity, for example
+`RUST_LOG=debug`.
+
+### Console commands
+
+`help`, `list`, `tps`, `status`, `say <message>`, `gamemode <mode> <player>`,
+`kick <player> [reason]`, `save`, `stop`. Stopping with Ctrl+C or SIGTERM also saves the
+world.
+
+Players can use `/help`, `/list`, `/tps` and `/status`. There is no permission system yet,
+so administrative commands are console-only.
+
+### Configuration
+
+All options are documented in the generated `vanadite.toml`. Invalid values are reported
+with the name of the offending key. A `server-icon.png` (64×64 PNG) in the server
+directory replaces the built-in icon.
+
+New players join in **creative mode** by default (`default_game_mode`), because survival
+mechanics are still incomplete.
+
+## Building from source
+
+Requirements:
+
+- Rust (stable, see `rust-version` in `Cargo.toml`).
+- Java 25 or newer, **at development time only**: version-specific data (packet ids, block
+  states, registries, tags) is produced by Mojang's official data generator, which runs
+  from the official server jar. Generated data is not committed to this repository.
+
+```sh
+cargo xtask extract-data   # downloads the official server jar, runs the data generator
+cargo build --release      # produces target/release/vanadite
+cargo test --workspace
+```
+
+`cargo xtask check-version` compares the targeted version with Mojang's version manifest.
+
+## Project layout
+
+| Crate | Purpose |
+| --- | --- |
+| `vanadite` | The executable |
+| `vanadite-server` | Networking, login, configuration phase, game loop, commands |
+| `vanadite-world` | Chunks, paletted containers, world generation, chunk store, region scheduler |
+| `vanadite-vwf` | Vanadite World Format storage |
+| `vanadite-packets` | Packet layouts of the targeted version |
+| `vanadite-protocol` | Wire types, framing, compression, encryption, NBT |
+| `vanadite-data` | Version data generated from the official data generator |
+| `vanadite-testclient` | Simulated client used by integration tests |
+| `xtask` | Data extraction and version tooling |
+
+Architecture decisions are recorded in [docs/adr](docs/adr).
+
+## Contributing and security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Please report vulnerabilities privately as
+described in [SECURITY.md](SECURITY.md).
+
+## License
+
+Vanadite is licensed under the [GNU General Public License v3.0](LICENSE).
+
+Vanadite is not an official Minecraft product and is not approved by or associated with
+Mojang or Microsoft. "Minecraft" is a trademark of Mojang AB.
