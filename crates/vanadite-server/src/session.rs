@@ -13,7 +13,7 @@ use vanadite_packets::status;
 use vanadite_packets::{GameProfile, Packet, ids, split_payload};
 use vanadite_protocol::frame::CompressionSettings;
 use vanadite_protocol::nbt::Text;
-use vanadite_protocol::types::ByteArray;
+use vanadite_protocol::types::{ByteArray, RemainingBytes};
 use vanadite_protocol::{ProtocolError, VarInt};
 
 use crate::auth;
@@ -118,7 +118,39 @@ async fn login(
         return Ok(None);
     }
 
-    let profile = if shared.config.server.online_mode {
+    let proxy = &shared.config.proxy;
+    let profile = if let Some(request) = crate::forwarding::request(proxy.mode) {
+        conn.send(&login::CustomQuery {
+            transaction_id: VarInt(1),
+            channel: request.channel.to_string(),
+            data: RemainingBytes(request.payload.clone()),
+        })
+        .await?;
+        let answer: login::CustomQueryAnswer =
+            expect(&conn.recv_timeout(LOGIN_TIMEOUT).await?, "login")?;
+        let data = answer
+            .data
+            .as_ref()
+            .filter(|_| answer.transaction_id.0 == 1)
+            .map(|d| d.0.as_slice());
+        match request.verify(&proxy.effective_secret(), data) {
+            Ok(f) => {
+                tracing::info!(name = %f.profile.name, %peer, address = %f.address, "accepted forwarded player");
+                f.profile
+            }
+            Err(e) => {
+                tracing::warn!(name = %hello.name, %peer, "login rejected: {e}");
+                let message = match e {
+                    crate::forwarding::ForwardingError::NotForwarded => {
+                        "This server only accepts connections through its proxy."
+                    }
+                    _ => "Unable to verify player details.",
+                };
+                disconnect_login(conn, message).await;
+                return Ok(None);
+            }
+        }
+    } else if shared.config.server.online_mode {
         let exchange = ServerExchange::new(vanadite_data::PROTOCOL_VERSION)
             .map_err(|e| NetError::Rejected(e.to_string()))?;
         conn.send(&login::KeyRequest {

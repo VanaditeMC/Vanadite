@@ -209,3 +209,154 @@ fn wrong_protocol_version_is_rejected_with_a_message() -> anyhow::Result<()> {
     server.wait()?;
     Ok(())
 }
+
+#[test]
+fn players_see_each_other_move_glide_and_leave() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let server = vanadite_server::start(test_config(), dir.path())?;
+    let addr = server.local_addr().to_string();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    rt.block_on(async {
+        let mut alice = TestClient::join(&addr, "Alice").await?;
+        alice.wait_for_spawn(2).await?;
+        let mut bob = TestClient::join(&addr, "Bob").await?;
+        bob.wait_for_spawn(2).await?;
+        let alice_id = alice.entity_id;
+        bob.process_until(|c, _| c.entities.contains_key(&alice_id))
+            .await?;
+        let bob_id = bob.entity_id;
+        alice
+            .process_until(|c, _| c.entities.contains_key(&bob_id))
+            .await?;
+
+        // Movement is mirrored to the other player.
+        alice.move_to(3.5, f64::from(MIN_Y + 4), 2.5).await?;
+        bob.process_until(|c, _| {
+            c.entities.get(&alice_id) == Some(&(3.5, f64::from(MIN_Y + 4), 2.5))
+        })
+        .await?;
+
+        // Gliding needs an elytra in the chest slot and the player in the air.
+        let elytra = vanadite_data::static_registry_id("minecraft:item", "minecraft:elytra")
+            .expect("elytra") as i32;
+        let mut item = Vec::new();
+        vanadite_protocol::codec::write_var_int(&mut item, 1);
+        vanadite_protocol::codec::write_var_int(&mut item, elytra);
+        item.extend_from_slice(&[0, 0]);
+        alice
+            .send(&p::SetCreativeModeSlot {
+                slot: 6,
+                item: vanadite_protocol::types::RemainingBytes(item),
+            })
+            .await?;
+        alice
+            .send(&p::MovePlayerPos {
+                x: 3.5,
+                y: f64::from(MIN_Y + 10),
+                z: 2.5,
+                flags: 0,
+            })
+            .await?;
+        alice
+            .send(&p::PlayerCommand {
+                entity_id: VarInt(alice_id),
+                action: VarInt(p::player_command::START_FALL_FLYING),
+                data: VarInt(0),
+            })
+            .await?;
+        let gliding = |c: &TestClient| {
+            c.entity_flags
+                .get(&alice_id)
+                .is_some_and(|f| f & p::data::flags::FALL_FLYING != 0)
+        };
+        bob.process_until(|c, _| gliding(c)).await?;
+        alice.process_until(|c, _| gliding(c)).await?;
+
+        // Landing ends the glide.
+        alice
+            .send(&p::MovePlayerPos {
+                x: 3.5,
+                y: f64::from(MIN_Y + 4),
+                z: 2.5,
+                flags: p::move_flags::ON_GROUND,
+            })
+            .await?;
+        bob.process_until(|c, _| !gliding(c)).await?;
+
+        // Leaving despawns the entity.
+        drop(alice);
+        bob.process_until(|c, _| !c.entities.contains_key(&alice_id))
+            .await?;
+        anyhow::Ok(())
+    })?;
+    server.stop();
+    server.wait()?;
+    Ok(())
+}
+
+#[test]
+fn vanarelay_forwarding_accepts_the_proxy_and_rejects_others() -> anyhow::Result<()> {
+    use vanadite_server::config::ProxyMode;
+    use vanadite_server::forwarding::{VANARELAY_CHANNEL, proxy};
+
+    const SECRET: &str = "test-secret-test-secret-test-secret";
+    let dir = tempfile::tempdir()?;
+    let mut config = test_config();
+    config.server.online_mode = true; // ignored in proxy mode; the proxy authenticates
+    config.proxy.mode = ProxyMode::Vanarelay;
+    config.proxy.secret = SECRET.into();
+    let server = vanadite_server::start(config, dir.path())?;
+    let addr = server.local_addr().to_string();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    rt.block_on(async {
+        let forwarded = vanadite_packets::GameProfile {
+            id: vanadite_protocol::Uuid(0x069a79f444e94726a5befca90e38aaf5),
+            name: "Forwarded".into(),
+            properties: vec![vanadite_packets::ProfileProperty {
+                name: "textures".into(),
+                value: "e30=".into(),
+                signature: Some("c2ln".into()),
+            }],
+        };
+        let mut player = TestClient::join_with(&addr, "Forwarded", |channel, payload| {
+            assert_eq!(channel, VANARELAY_CHANNEL);
+            Some(proxy::answer(SECRET, payload, "203.0.113.9", &forwarded))
+        })
+        .await?;
+        player.wait_for_spawn(1).await?;
+
+        // A direct client (no answer) and a proxy with the wrong secret are refused.
+        let direct = TestClient::join(&addr, "Direct").await;
+        assert!(
+            direct.as_ref().is_err_and(|e| e
+                .to_string()
+                .contains("only accepts connections through its proxy")),
+            "direct connection must be refused: {direct:?}"
+        );
+        let wrong = TestClient::join_with(&addr, "Wrong", |_, payload| {
+            Some(proxy::answer(
+                "wrong-secret-wrong-secret-wrong-sec",
+                payload,
+                "203.0.113.9",
+                &forwarded,
+            ))
+        })
+        .await;
+        assert!(
+            wrong
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains("Unable to verify")),
+            "bad signature must be refused: {wrong:?}"
+        );
+        anyhow::Ok(())
+    })?;
+    server.stop();
+    server.wait()?;
+    Ok(())
+}

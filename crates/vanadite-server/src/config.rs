@@ -14,6 +14,38 @@ pub struct Config {
     pub server: ServerSection,
     pub world: WorldSection,
     pub threads: ThreadSection,
+    pub proxy: ProxySection,
+}
+
+/// How players reach the server.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ProxyMode {
+    /// Players connect directly; `server.online_mode` decides about Mojang authentication.
+    #[default]
+    None,
+    /// Only connections forwarded by VanaRelay (challenge-bound player info forwarding).
+    Vanarelay,
+    /// Only connections forwarded by Velocity (modern forwarding).
+    Velocity,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProxySection {
+    pub mode: ProxyMode,
+    /// Shared forwarding secret. The environment variable `VANADITE_PROXY_SECRET` overrides it.
+    pub secret: String,
+}
+
+impl ProxySection {
+    /// The secret in effect (environment first, then the file).
+    pub fn effective_secret(&self) -> String {
+        std::env::var("VANADITE_PROXY_SECRET")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.secret.clone())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -184,6 +216,16 @@ compression_level = 4
 region_workers = 0
 chunk_workers = 0
 network_workers = 0
+
+[proxy]
+# "none": players connect directly.
+# "vanarelay" or "velocity": only accept players forwarded by that proxy. The proxy then
+# authenticates players with Mojang and server.online_mode is not used. Make sure this
+# port is not reachable from the internet without the proxy.
+mode = "none"
+# Shared forwarding secret, at least 32 characters; must match the proxy configuration.
+# The environment variable VANADITE_PROXY_SECRET takes precedence.
+secret = ""
 "#;
 
 #[derive(Debug, thiserror::Error)]
@@ -294,6 +336,12 @@ impl Config {
                 "must be at least 1",
             ));
         }
+        if self.proxy.mode != ProxyMode::None && self.proxy.effective_secret().len() < 32 {
+            return Err(invalid(
+                "proxy.secret",
+                "must be at least 32 characters when proxy.mode is not \"none\" (or set VANADITE_PROXY_SECRET)",
+            ));
+        }
         for (key, v) in [
             ("threads.region_workers", self.threads.region_workers),
             ("threads.chunk_workers", self.threads.chunk_workers),
@@ -348,6 +396,22 @@ mod tests {
         assert!(e.to_string().contains("server.view_distance"));
         let e = Config::parse("[server]\nunknown = 1\n", "t").expect_err("unknown key");
         assert!(e.to_string().contains("unknown"));
+    }
+
+    #[test]
+    fn proxy_mode_requires_a_long_secret() {
+        let e = Config::parse("[proxy]\nmode = \"vanarelay\"\n", "t").expect_err("no secret");
+        assert!(e.to_string().contains("proxy.secret"));
+        let ok = format!(
+            "[proxy]\nmode = \"vanarelay\"\nsecret = \"{}\"\n",
+            "x".repeat(32)
+        );
+        assert_eq!(
+            Config::parse(&ok, "t").expect("valid").proxy.mode,
+            ProxyMode::Vanarelay
+        );
+        let e = Config::parse("[proxy]\nmode = \"bungee\"\n", "t").expect_err("unknown mode");
+        assert!(e.to_string().contains("bungee"));
     }
 
     #[test]

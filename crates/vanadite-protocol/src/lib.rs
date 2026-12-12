@@ -10,7 +10,7 @@ pub mod nbt;
 pub mod types;
 
 pub use codec::{Decode, Encode, Reader};
-pub use types::{BitSet, Position, Uuid, VarInt, VarLong};
+pub use types::{BitSet, LpVec3, Position, Uuid, VarInt, VarLong};
 
 /// Errors produced while decoding protocol data. Every variant is safe to report to a peer:
 /// malformed input never panics.

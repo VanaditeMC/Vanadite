@@ -2,7 +2,7 @@
 
 use vanadite_protocol::codec::{Decode, Encode, Reader, write_var_int};
 use vanadite_protocol::types::{ByteArray, RemainingBytes};
-use vanadite_protocol::{BitSet, Position, ProtocolError, Result, Uuid, VarInt};
+use vanadite_protocol::{BitSet, LpVec3, Position, ProtocolError, Result, Uuid, VarInt};
 
 use crate::ids::play::{clientbound as cb, serverbound as sb};
 use crate::{Nbt, ProfileProperty, packet};
@@ -372,6 +372,225 @@ impl crate::Packet for PlayerInfoUpdate {
     }
 }
 
+// ---------------------------------------------------------------- entities
+
+/// Converts degrees to the 1/256-turn byte angle used on the wire.
+pub fn angle(degrees: f32) -> u8 {
+    (degrees.rem_euclid(360.0) * 256.0 / 360.0).floor() as i32 as u8
+}
+
+packet!(
+    /// Spawns a non-player-controlled view of an entity (also used for other players).
+    AddEntity = cb::ADD_ENTITY; {
+    entity_id: VarInt,
+    uuid: Uuid,
+    /// Id in the `minecraft:entity_type` registry.
+    entity_type: VarInt,
+    x: f64,
+    y: f64,
+    z: f64,
+    velocity: LpVec3,
+    pitch: u8,
+    yaw: u8,
+    head_yaw: u8,
+    data: VarInt,
+});
+packet!(RemoveEntities = cb::REMOVE_ENTITIES; { entity_ids: Vec<VarInt> });
+packet!(
+    /// Absolute position and rotation of an entity. `path_type` 0 is a linear path.
+    EntityPositionSync = cb::ENTITY_POSITION_SYNC; {
+    entity_id: VarInt,
+    path_type: VarInt,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+    head_yaw: f32,
+    on_ground: bool,
+});
+packet!(RotateHead = cb::ROTATE_HEAD; { entity_id: VarInt, head_yaw: u8 });
+packet!(EntityEvent = cb::ENTITY_EVENT; { entity_id: i32, event: u8 });
+packet!(
+    /// Arm swing of another entity: hand (0 main, 1 off), animation type and duration in ticks.
+    SwingAnimation = cb::SWING_ANIMATION; {
+    entity_id: VarInt,
+    hand: VarInt,
+    animation: VarInt,
+    duration: VarInt,
+});
+packet!(SetEntityData = cb::SET_ENTITY_DATA; { entity_id: VarInt, data: EntityData });
+packet!(
+    /// Sets one slot of the player inventory (0-8 hotbar, 9-35 main, 36-39 feet to head, 40 off hand).
+    SetPlayerInventory = cb::SET_PLAYER_INVENTORY; { slot: VarInt, item: ItemStack });
+
+/// Entity event ids.
+pub mod entity_event {
+    /// Operator permission level 0 to 4 is `PERMISSION_LEVEL_ALL + level`.
+    pub const PERMISSION_LEVEL_ALL: u8 = 24;
+}
+
+/// Swing animation types.
+pub mod swing {
+    pub const WHACK: i32 = 1;
+    /// Duration of the default swing in ticks.
+    pub const DEFAULT_DURATION: i32 = 6;
+}
+
+/// Synchronized entity data: `(index, serializer, value)` entries followed by `0xff`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EntityData(pub Vec<u8>);
+
+/// Serializer ids and well-known entity data indices.
+pub mod data {
+    pub const BYTE: i32 = 0;
+    pub const POSE: i32 = 20;
+    pub const HUMANOID_ARM: i32 = 42;
+
+    /// `Entity`: bit flags, see [`flags`].
+    pub const SHARED_FLAGS: u8 = 0;
+    /// `Entity`: pose, see [`pose`].
+    pub const POSE_INDEX: u8 = 6;
+    /// `Avatar`: main hand (0 left, 1 right).
+    pub const MAIN_HAND: u8 = 15;
+    /// `Avatar`: displayed skin parts.
+    pub const SKIN_PARTS: u8 = 16;
+
+    pub mod flags {
+        pub const CROUCHING: u8 = 0x02;
+        pub const SPRINTING: u8 = 0x08;
+        pub const FALL_FLYING: u8 = 0x80;
+    }
+
+    pub mod pose {
+        pub const STANDING: i32 = 0;
+        pub const FALL_FLYING: i32 = 1;
+        pub const CROUCHING: i32 = 5;
+    }
+}
+
+impl EntityData {
+    pub fn byte(mut self, index: u8, value: u8) -> Self {
+        self.0.push(index);
+        write_var_int(&mut self.0, data::BYTE);
+        self.0.push(value);
+        self
+    }
+
+    /// An entry whose value is a single VarInt (poses, enums).
+    pub fn var_int(mut self, index: u8, serializer: i32, value: i32) -> Self {
+        self.0.push(index);
+        write_var_int(&mut self.0, serializer);
+        write_var_int(&mut self.0, value);
+        self
+    }
+}
+
+impl Encode for EntityData {
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.0);
+        out.push(0xff);
+    }
+}
+
+impl Decode for EntityData {
+    /// Keeps the raw entries; only the byte and VarInt serializers can be skipped over.
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        let mut raw = Vec::new();
+        loop {
+            let index = r.u8()?;
+            if index == 0xff {
+                return Ok(Self(raw));
+            }
+            raw.push(index);
+            let serializer = r.var_int()?;
+            write_var_int(&mut raw, serializer);
+            match serializer {
+                data::BYTE => raw.push(r.u8()?),
+                data::POSE | data::HUMANOID_ARM | 1 => write_var_int(&mut raw, r.var_int()?),
+                _ => return Err(ProtocolError::InvalidValue("entity data serializer")),
+            }
+        }
+    }
+}
+
+/// An item stack without data components. A count of 0 or less is the empty stack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ItemStack {
+    /// Id in the `minecraft:item` registry.
+    pub item: i32,
+    pub count: i32,
+}
+
+impl ItemStack {
+    pub const EMPTY: Self = Self { item: 0, count: 0 };
+}
+
+impl Decode for ItemStack {
+    /// Reads stacks without data component changes only.
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        let count = r.var_int()?;
+        if count <= 0 {
+            return Ok(Self::EMPTY);
+        }
+        let item = r.var_int()?;
+        if r.var_int()? != 0 || r.var_int()? != 0 {
+            return Err(ProtocolError::InvalidValue(
+                "item stack with data components",
+            ));
+        }
+        Ok(Self { item, count })
+    }
+}
+
+impl Encode for ItemStack {
+    fn encode(&self, out: &mut Vec<u8>) {
+        match self {
+            s if s.count > 0 => {
+                write_var_int(out, s.count);
+                write_var_int(out, s.item);
+                write_var_int(out, 0); // added components
+                write_var_int(out, 0); // removed components
+            }
+            _ => write_var_int(out, 0),
+        }
+    }
+}
+
+/// Equipment slot ids used by `SetEquipment`.
+pub mod equipment {
+    pub const MAINHAND: u8 = 0;
+    pub const OFFHAND: u8 = 1;
+    pub const FEET: u8 = 2;
+    pub const LEGS: u8 = 3;
+    pub const CHEST: u8 = 4;
+    pub const HEAD: u8 = 5;
+}
+
+/// Equipment shown on another entity. Encode-only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetEquipment {
+    pub entity_id: i32,
+    pub slots: Vec<(u8, ItemStack)>,
+}
+
+impl crate::Packet for SetEquipment {
+    const ID: i32 = cb::SET_EQUIPMENT;
+
+    fn encode_body(&self, out: &mut Vec<u8>) {
+        write_var_int(out, self.entity_id);
+        for (i, (slot, item)) in self.slots.iter().enumerate() {
+            let more = if i + 1 < self.slots.len() { 0x80 } else { 0 };
+            out.push(slot | more);
+            item.encode(out);
+        }
+    }
+
+    fn decode_body(_: &mut Reader<'_>) -> Result<Self> {
+        Err(ProtocolError::InvalidValue("SetEquipment is encode-only"))
+    }
+}
+
 // ---------------------------------------------------------------- serverbound
 
 packet!(AcceptTeleportation = sb::ACCEPT_TELEPORTATION; {
@@ -428,6 +647,33 @@ packet!(
 packet!(PlayClientInformation = sb::CLIENT_INFORMATION; {
     info: crate::configuration::ClientInformationData,
 });
+
+/// Player command actions.
+pub mod player_command {
+    pub const START_SPRINTING: i32 = 1;
+    pub const STOP_SPRINTING: i32 = 2;
+    pub const START_FALL_FLYING: i32 = 6;
+}
+
+packet!(PlayerCommand = sb::PLAYER_COMMAND; { entity_id: VarInt, action: VarInt, data: VarInt });
+
+/// Movement key flags of `PlayerInput`.
+pub mod input {
+    pub const SHIFT: u8 = 0x20;
+    pub const SPRINT: u8 = 0x40;
+}
+
+packet!(PlayerInput = sb::PLAYER_INPUT; { flags: u8 });
+packet!(
+    /// Sent when the player starts or stops flying (flag `0x02`).
+    ServerboundPlayerAbilities = sb::PLAYER_ABILITIES; { flags: u8 });
+packet!(
+    /// Left click into the air or at an entity: the main-hand arm swing.
+    Punch = sb::PUNCH; {});
+packet!(UseItem = sb::USE_ITEM; { hand: VarInt, sequence: VarInt, yaw: f32, pitch: f32 });
+packet!(
+    /// Game mode switcher (F3+F4); requires the gamemaster permission level.
+    ChangeGameMode = sb::CHANGE_GAME_MODE; { mode: VarInt });
 
 impl SetCreativeModeSlot {
     /// Returns `(item count, item registry id)` or `None` for an empty slot. Data components

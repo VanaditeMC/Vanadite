@@ -2,6 +2,7 @@
 
 pub mod chunk_packets;
 mod commands;
+mod entities;
 pub mod io;
 pub mod metrics;
 pub mod player;
@@ -67,6 +68,8 @@ pub struct Game {
     item_blocks: Vec<Option<vanadite_data::BlockState>>,
     spiral: Vec<(i32, i32)>,
     dimension_type: i32,
+    player_entity_type: i32,
+    elytra: Option<i32>,
     last_autosave: Instant,
     last_unload: Instant,
     stop: bool,
@@ -91,6 +94,13 @@ impl Game {
                 OVERWORLD,
             )
             .map_or(0, |v| v as i32),
+            player_entity_type: vanadite_data::static_registry_id(
+                "minecraft:entity_type",
+                "minecraft:player",
+            )
+            .map_or(0, |v| v as i32),
+            elytra: vanadite_data::static_registry_id("minecraft:item", "minecraft:elytra")
+                .map(|v| v as i32),
             shared: setup.shared,
             world: setup.world,
             vwf: setup.vwf,
@@ -186,6 +196,7 @@ impl Game {
             server_view_distance: i32::from(self.shared.config.server.view_distance),
             item_blocks: &self.item_blocks,
             spiral: &self.spiral,
+            elytra: self.elytra,
         };
         let (outboxes, durations) = self.executor.run_mut(&mut groups, |group| {
             let mut out = Outbox::default();
@@ -204,6 +215,7 @@ impl Game {
         for out in outboxes {
             self.apply(out);
         }
+        self.sync_entities();
     }
 
     /// Applies one region's cross-region effects. Runs sequentially in region order.
@@ -239,6 +251,17 @@ impl Game {
         }
         for pos in out.chunk_requests {
             self.request_chunk(pos);
+        }
+        for (entity_id, mode) in out.game_mode_requests {
+            if let Some(name) = self
+                .players
+                .iter()
+                .find(|p| p.entity_id == entity_id)
+                .map(|p| p.profile.name.clone())
+            {
+                tracing::info!("{name} switched to {} mode", mode.name());
+                self.set_game_mode(&name, mode);
+            }
         }
     }
 
@@ -355,6 +378,12 @@ impl Game {
             entity_id, np.profile, np.sink, np.inbound, pos, rot, game_mode, view, now,
         );
         player.selected_slot = slot.min(8);
+        if let Some(d) = &saved {
+            player.restore_inventory(&d.inventory);
+        }
+        if let Some(info) = &np.info {
+            player.set_client_options(info);
+        }
         let cfg = &self.shared.config.server;
 
         player.send(&p::Login {
@@ -381,6 +410,7 @@ impl Game {
             enforces_secure_chat: false,
         });
         player.send(&player.abilities_packet());
+        player.send_inventory();
         player.send(&p::SetDefaultSpawnPosition {
             dimension: OVERWORLD.into(),
             pos: Position::new(spawn.0, spawn.1, spawn.2),
@@ -447,6 +477,7 @@ impl Game {
                 rotation: p.rot,
                 game_mode: p.game_mode.id(),
                 selected_slot: p.selected_slot,
+                inventory: p.saved_inventory(),
             },
         )
     }
@@ -469,6 +500,7 @@ impl Game {
             data.push(Self::player_data(p));
         }
         self.storage.save_players(data);
+        self.despawn_for_all(&gone.iter().map(|p| p.entity_id).collect());
         let ids = gone.iter().map(|p| p.profile.id).collect();
         self.broadcast(&p::PlayerInfoRemove { players: ids });
         for p in &gone {

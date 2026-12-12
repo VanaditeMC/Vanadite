@@ -34,6 +34,18 @@ pub enum Inbound {
     Chat(String),
     Command(String),
     ClientInformation(ClientInformationData),
+    /// A `ServerboundPlayerCommand` action (sprinting, elytra start, ...).
+    PlayerCommand(i32),
+    /// Movement key flags.
+    Input(u8),
+    /// The player started (true) or stopped flying.
+    Flying(bool),
+    /// Main-hand arm swing.
+    Punch,
+    /// Use of the item in a hand (0 main, 1 off) without a target block.
+    UseItem(i32),
+    /// F3+F4 game mode switcher; carries the game mode id.
+    ChangeGameMode(i32),
     Loaded,
     /// The connection ended; carries a reason for the log.
     Closed(String),
@@ -107,6 +119,14 @@ pub fn decode_play(payload: &[u8]) -> Result<Option<Inbound>, ProtocolError> {
         sb::CLIENT_INFORMATION => {
             Inbound::ClientInformation(p::PlayClientInformation::from_body(body)?.info)
         }
+        sb::PLAYER_COMMAND => Inbound::PlayerCommand(p::PlayerCommand::from_body(body)?.action.0),
+        sb::PLAYER_INPUT => Inbound::Input(p::PlayerInput::from_body(body)?.flags),
+        sb::PLAYER_ABILITIES => Inbound::Flying(
+            p::ServerboundPlayerAbilities::from_body(body)?.flags & p::abilities::FLYING != 0,
+        ),
+        sb::PUNCH => Inbound::Punch,
+        sb::USE_ITEM => Inbound::UseItem(p::UseItem::from_body(body)?.hand.0),
+        sb::CHANGE_GAME_MODE => Inbound::ChangeGameMode(p::ChangeGameMode::from_body(body)?.mode.0),
         sb::PLAYER_LOADED => Inbound::Loaded,
         _ => return Ok(None),
     }))

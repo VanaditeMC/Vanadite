@@ -7,7 +7,7 @@
 //! `options` byte of `LoginFinished` and takes effect from `LoginAcknowledged` on.
 
 use vanadite_protocol::Uuid;
-use vanadite_protocol::types::ByteArray;
+use vanadite_protocol::types::{ByteArray, RemainingBytes};
 
 use crate::ids::login::{clientbound as cb, serverbound as sb};
 use crate::{GameProfile, packet};
@@ -23,6 +23,12 @@ packet!(
     /// The client's X25519 public key (X.509 encoded) and the HMAC-SHA256 integrity digest of the
     /// key exchange.
     KeyResponse = sb::KEY; { public_key: ByteArray, signature: [u8; 32] });
+packet!(
+    /// Answer to a login plugin request; `None` if the client did not understand it.
+    CustomQueryAnswer = sb::CUSTOM_QUERY_ANSWER; {
+    transaction_id: vanadite_protocol::VarInt,
+    data: Option<RemainingBytes>,
+});
 packet!(OptionsApplied = sb::OPTIONS_APPLIED; {});
 packet!(LoginAcknowledged = sb::LOGIN_ACKNOWLEDGED; {});
 
@@ -34,6 +40,13 @@ packet!(
     server_id: String,
     public_key: ByteArray,
     should_authenticate: bool,
+});
+packet!(
+    /// Login plugin request; used for proxy player info forwarding.
+    CustomQuery = cb::CUSTOM_QUERY; {
+    transaction_id: vanadite_protocol::VarInt,
+    channel: String,
+    data: RemainingBytes,
 });
 packet!(ApplyOptions = cb::APPLY_OPTIONS; { options: u8 });
 packet!(SetupCompression = cb::SETUP_COMPRESSION; { threshold: vanadite_protocol::VarInt });

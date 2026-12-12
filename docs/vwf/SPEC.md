@@ -155,9 +155,18 @@ In payloads, strings are a u16 byte length followed by UTF-8; f32/f64 are IEEE 7
 **LEVL, version 1:** name (string), seed (i64), generator (string), spawn x, y, z (3 × i32),
 game time (i64), data version (i32).
 
+**LEVL, version 2:** version 1 followed by day time (i64, ticks of the overworld day clock) and
+daylight cycle (u8: 1 the day clock advances, 0 it is frozen). Version 1 records read as day
+time 0 with the cycle enabled.
+
 **PLYR, version 1:** name (string), dimension (string), x, y, z (3 × f64), yaw, pitch
 (2 × f32), game mode (u8: 0 survival, 1 creative, 2 adventure, 3 spectator),
 selected hotbar slot (u8).
+
+**PLYR, version 2:** version 1 followed by the inventory: a u8 count, then per stack the slot
+(u8, player menu numbering: 5 to 8 armour, 9 to 35 main, 36 to 44 hotbar, 45 off hand), the item
+name (string such as `minecraft:stone`) and the count (u8). Item names instead of numeric ids keep
+inventories valid across Minecraft versions. Version 1 records read as an empty inventory.
 
 ## Versioning
 

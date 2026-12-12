@@ -168,7 +168,7 @@ impl Game {
         }
     }
 
-    fn set_game_mode(&mut self, name: &str, mode: GameMode) -> Vec<String> {
+    pub(super) fn set_game_mode(&mut self, name: &str, mode: GameMode) -> Vec<String> {
         let Some(player) = self
             .players
             .iter_mut()
@@ -176,13 +176,7 @@ impl Game {
         else {
             return vec![format!("No player named {name}")];
         };
-        player.game_mode = mode;
-        player.send(&p::GameEvent {
-            event: p::game_event::CHANGE_GAME_MODE,
-            value: f32::from(mode.id()),
-        });
-        let abilities = player.abilities_packet();
-        player.send(&abilities);
+        player.set_game_mode(mode);
         let entry = Self::info_entry(player);
         let player_name = player.profile.name.clone();
         self.broadcast(&p::PlayerInfoUpdate {

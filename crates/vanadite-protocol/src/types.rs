@@ -264,6 +264,85 @@ impl Decode for RemainingBytes {
     }
 }
 
+/// A low-precision vector (used for entity velocity).
+///
+/// Wire format: a scale factor and three 15-bit components packed into 6 bytes (first byte,
+/// second byte, then a big-endian u32); the low two bits of the first byte hold the scale, bit 2
+/// says that the upper scale bits follow as a VarInt. A single `0` byte encodes the zero vector.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct LpVec3(pub f64, pub f64, pub f64);
+
+impl LpVec3 {
+    const MAX: f64 = 1.717_986_918_3e10;
+    const MIN: f64 = 3.051_944_088_384_301e-5;
+    const QUANT: f64 = 32766.0;
+
+    fn sanitize(v: f64) -> f64 {
+        if v.is_nan() {
+            0.0
+        } else {
+            v.clamp(-Self::MAX, Self::MAX)
+        }
+    }
+
+    fn pack(v: f64) -> u64 {
+        // Rounds half up like the reference implementation.
+        ((v * 0.5 + 0.5) * Self::QUANT + 0.5).floor() as u64 & 0x7fff
+    }
+
+    fn unpack(v: u64) -> f64 {
+        ((v & 0x7fff) as f64).min(Self::QUANT) * 2.0 / Self::QUANT - 1.0
+    }
+}
+
+impl Encode for LpVec3 {
+    fn encode(&self, out: &mut Vec<u8>) {
+        let (x, y, z) = (
+            Self::sanitize(self.0),
+            Self::sanitize(self.1),
+            Self::sanitize(self.2),
+        );
+        let max = x.abs().max(y.abs()).max(z.abs());
+        if max < Self::MIN {
+            out.push(0);
+            return;
+        }
+        let scale = max.ceil() as u64;
+        let continued = scale & 3 != scale;
+        let low = if continued { (scale & 3) | 4 } else { scale };
+        let s = scale as f64;
+        let bits = low | Self::pack(x / s) << 3 | Self::pack(y / s) << 18 | Self::pack(z / s) << 33;
+        out.push(bits as u8);
+        out.push((bits >> 8) as u8);
+        out.extend_from_slice(&((bits >> 16) as u32).to_be_bytes());
+        if continued {
+            write_var_int(out, (scale >> 2) as i32);
+        }
+    }
+}
+
+impl Decode for LpVec3 {
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        let b0 = u64::from(r.u8()?);
+        if b0 == 0 {
+            return Ok(Self::default());
+        }
+        let b1 = u64::from(r.u8()?);
+        let high = u64::from(u32::from_be_bytes(r.array()?));
+        let bits = high << 16 | b1 << 8 | b0;
+        let mut scale = b0 & 3;
+        if b0 & 4 != 0 {
+            scale |= (u64::from(r.var_int()? as u32)) << 2;
+        }
+        let s = scale as f64;
+        Ok(Self(
+            Self::unpack(bits >> 3) * s,
+            Self::unpack(bits >> 18) * s,
+            Self::unpack(bits >> 33) * s,
+        ))
+    }
+}
+
 /// Fixed-size bit set (`ceil(n / 8)` bytes, no length prefix).
 pub fn decode_fixed_bitset(r: &mut Reader<'_>, bits: usize) -> Result<Vec<u8>> {
     Ok(r.take(bits.div_ceil(8))?.to_vec())
@@ -309,6 +388,27 @@ mod tests {
         assert_eq!(u.to_hyphenated(), "069a79f4-44e9-4726-a5be-fca90e38aaf5");
         assert_eq!(Uuid::parse("069a79f444e94726a5befca90e38aaf5"), Some(u));
         assert_eq!(Uuid::parse("nope"), None);
+    }
+
+    #[test]
+    fn lp_vec3_round_trips_within_precision() {
+        for v in [
+            LpVec3(0.0, 0.0, 0.0),
+            LpVec3(0.1, -0.08, 0.5),
+            LpVec3(3.9, -2.5, 1.0),
+            LpVec3(-100.0, 20.0, 7.25),
+        ] {
+            let mut out = Vec::new();
+            v.encode(&mut out);
+            let d = LpVec3::decode(&mut Reader::new(&out)).expect("decode");
+            let tolerance = v.0.abs().max(v.1.abs()).max(v.2.abs()).ceil() / 16000.0;
+            for (a, b) in [(v.0, d.0), (v.1, d.1), (v.2, d.2)] {
+                assert!((a - b).abs() <= tolerance.max(1e-9), "{a} vs {b}");
+            }
+        }
+        let mut out = Vec::new();
+        LpVec3(0.0, 1e-6, 0.0).encode(&mut out);
+        assert_eq!(out, [0]);
     }
 
     #[test]

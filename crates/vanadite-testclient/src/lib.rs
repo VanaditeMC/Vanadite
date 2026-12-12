@@ -43,6 +43,10 @@ pub struct TestClient {
     pub teleports: u32,
     pub messages: Vec<String>,
     pub block_updates: Vec<(Position, i32)>,
+    /// Spawned entities by id: position.
+    pub entities: HashMap<i32, (f64, f64, f64)>,
+    /// Last shared entity flags received per entity id.
+    pub entity_flags: HashMap<i32, u8>,
 }
 
 impl TestClient {
@@ -64,6 +68,8 @@ impl TestClient {
             teleports: 0,
             messages: Vec::new(),
             block_updates: Vec::new(),
+            entities: HashMap::new(),
+            entity_flags: HashMap::new(),
         })
     }
 
@@ -122,6 +128,16 @@ impl TestClient {
     /// Logs in (offline mode) and completes configuration. Returns after the play `login`
     /// packet was received.
     pub async fn join(addr: &str, name: &str) -> anyhow::Result<Self> {
+        Self::join_with(addr, name, |_, _| None).await
+    }
+
+    /// Like [`Self::join`], answering login plugin requests (channel, payload) with `answer`;
+    /// `None` is the answer of a client that does not understand the request.
+    pub async fn join_with(
+        addr: &str,
+        name: &str,
+        mut answer: impl FnMut(&str, &[u8]) -> Option<Vec<u8>>,
+    ) -> anyhow::Result<Self> {
         let mut c = Self::connect(addr).await?;
         c.name = name.to_string();
         c.send(&handshake(addr, intent::LOGIN)).await?;
@@ -162,6 +178,16 @@ impl TestClient {
                         "login rejected: {}",
                         login::LoginDisconnect::from_body(&r.body)?.reason_json
                     )
+                }
+                ids::login::clientbound::CUSTOM_QUERY => {
+                    let q = login::CustomQuery::from_body(&r.body)?;
+                    let data =
+                        answer(&q.channel, &q.data.0).map(vanadite_protocol::types::RemainingBytes);
+                    c.send(&login::CustomQueryAnswer {
+                        transaction_id: q.transaction_id,
+                        data,
+                    })
+                    .await?;
                 }
                 ids::login::clientbound::KEY => bail!("server is in online mode"),
                 other => bail!("unexpected login packet {other}"),
@@ -260,6 +286,28 @@ impl TestClient {
             cb::BLOCK_UPDATE => {
                 let u = p::BlockUpdate::from_body(&r.body)?;
                 self.block_updates.push((u.pos, u.state.0));
+            }
+            cb::ADD_ENTITY => {
+                let a = p::AddEntity::from_body(&r.body)?;
+                self.entities.insert(a.entity_id.0, (a.x, a.y, a.z));
+            }
+            cb::ENTITY_POSITION_SYNC => {
+                let s = p::EntityPositionSync::from_body(&r.body)?;
+                if let Some(pos) = self.entities.get_mut(&s.entity_id.0) {
+                    *pos = (s.x, s.y, s.z);
+                }
+            }
+            cb::REMOVE_ENTITIES => {
+                for id in p::RemoveEntities::from_body(&r.body)?.entity_ids {
+                    self.entities.remove(&id.0);
+                }
+            }
+            cb::SET_ENTITY_DATA => {
+                let d = p::SetEntityData::from_body(&r.body)?;
+                // Entries are (index, serializer, value); shared flags are index 0, a byte.
+                if let [0, 0, flags, ..] = d.data.0[..] {
+                    self.entity_flags.insert(d.entity_id.0, flags);
+                }
             }
             cb::DISCONNECT => bail!("disconnected by server"),
             _ => {}

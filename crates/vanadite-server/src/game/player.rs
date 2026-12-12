@@ -36,6 +36,8 @@ pub struct TickCtx<'a> {
     pub item_blocks: &'a [Option<BlockState>],
     /// Chunk offsets within 32 chunks, nearest first.
     pub spiral: &'a [(i32, i32)],
+    /// Item id of the elytra, the only item that allows gliding.
+    pub elytra: Option<i32>,
 }
 
 /// Effects of a region's tick that touch other regions or global state. Applied sequentially
@@ -46,6 +48,8 @@ pub struct Outbox {
     pub chat: Vec<Text>,
     pub commands: Vec<(i32, String)>,
     pub chunk_requests: Vec<ChunkPos>,
+    /// Game mode switches requested with F3+F4: (entity id, game mode).
+    pub game_mode_requests: Vec<(i32, GameMode)>,
 }
 
 #[derive(Debug)]
@@ -64,6 +68,8 @@ pub struct Player {
     pub pos: (f64, f64, f64),
     pub rot: (f32, f32),
     pub on_ground: bool,
+    /// Whether the player is flying (creative or spectator flight).
+    pub flying: bool,
     pub game_mode: GameMode,
     client_view_distance: i32,
     pub loaded: HashSet<ChunkPos>,
@@ -80,6 +86,42 @@ pub struct Player {
     pub selected_slot: u8,
     /// Set when the player must be removed, with the reason.
     pub removed: Option<String>,
+    /// Operator permission level (0 to 4).
+    pub op_level: u8,
+    /// Entity state seen by other players.
+    pub look: Look,
+    /// Entity ids of the other players this client currently has spawned.
+    pub tracked: HashSet<i32>,
+}
+
+/// The synchronized appearance of a player entity and what changed since the last sync.
+#[derive(Debug, Clone)]
+pub struct Look {
+    pub shared_flags: u8,
+    pub pose: i32,
+    pub skin_parts: u8,
+    pub main_hand: i32,
+    input: u8,
+    /// Entity data changed and must be sent to the player and its trackers.
+    pub data_dirty: bool,
+    /// Held or worn items changed.
+    pub equipment_dirty: bool,
+    /// The main-hand arm swing must be shown to trackers.
+    pub swing: bool,
+    /// Position and rotation last sent to trackers.
+    pub synced: ((f64, f64, f64), (f32, f32), bool),
+}
+
+impl Look {
+    /// Full entity data, as sent when a player is spawned for a viewer or changed.
+    pub fn entity_data(&self) -> p::EntityData {
+        use p::data;
+        p::EntityData::default()
+            .byte(data::SHARED_FLAGS, self.shared_flags)
+            .var_int(data::POSE_INDEX, data::POSE, self.pose)
+            .var_int(data::MAIN_HAND, data::HUMANOID_ARM, self.main_hand)
+            .byte(data::SKIN_PARTS, self.skin_parts)
+    }
 }
 
 impl Player {
@@ -103,6 +145,7 @@ impl Player {
             pos,
             rot,
             on_ground: false,
+            flying: game_mode == GameMode::Spectator,
             game_mode,
             client_view_distance,
             loaded: HashSet::new(),
@@ -120,7 +163,96 @@ impl Player {
             inventory: [None; 46],
             selected_slot: 0,
             removed: None,
+            op_level: 0,
+            look: Look {
+                shared_flags: 0,
+                pose: p::data::pose::STANDING,
+                skin_parts: 0x7f,
+                main_hand: 1,
+                input: 0,
+                data_dirty: true,
+                equipment_dirty: true,
+                swing: false,
+                synced: (pos, rot, false),
+            },
+            tracked: HashSet::new(),
         }
+    }
+
+    /// Applies the skin and main-hand settings from the client options.
+    pub fn set_client_options(
+        &mut self,
+        info: &vanadite_packets::configuration::ClientInformationData,
+    ) {
+        let parts = info.skin_parts & 0x7f;
+        let hand = info.main_hand.0.clamp(0, 1);
+        if parts != self.look.skin_parts || hand != self.look.main_hand {
+            self.look.skin_parts = parts;
+            self.look.main_hand = hand;
+            self.look.data_dirty = true;
+        }
+    }
+
+    /// The inventory for saving, with item names instead of version-specific ids.
+    pub fn saved_inventory(&self) -> Vec<(u8, String, u8)> {
+        let names = vanadite_data::static_registry("minecraft:item").unwrap_or(&[]);
+        self.inventory
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, s)| {
+                let (item, count) = (*s)?;
+                let name = names.get(usize::try_from(item).ok()?)?;
+                Some((slot as u8, (*name).to_string(), count.clamp(1, 99) as u8))
+            })
+            .collect()
+    }
+
+    /// Restores a saved inventory; unknown item names are dropped with a warning.
+    pub fn restore_inventory(&mut self, saved: &[(u8, String, u8)]) {
+        for (slot, name, count) in saved {
+            match vanadite_data::static_registry_id("minecraft:item", name) {
+                Some(id) if (*slot as usize) < self.inventory.len() => {
+                    self.inventory[*slot as usize] = Some((id as i32, i32::from(*count)));
+                }
+                _ => {
+                    tracing::warn!(player = %self.profile.name, "dropped unknown saved item {name} in slot {slot}")
+                }
+            }
+        }
+    }
+
+    /// Sends every non-empty inventory slot to the client.
+    pub fn send_inventory(&mut self) {
+        for slot in 0..self.inventory.len() {
+            let Some((item, count)) = self.inventory[slot] else {
+                continue;
+            };
+            if let Some(index) = inventory_index(slot) {
+                self.send(&p::SetPlayerInventory {
+                    slot: VarInt(index),
+                    item: p::ItemStack { item, count },
+                });
+            }
+        }
+    }
+
+    /// Items shown on this player: main hand, off hand, then armour.
+    pub fn equipment(&self) -> Vec<(u8, p::ItemStack)> {
+        use p::equipment::*;
+        let stack = |slot: usize| {
+            self.inventory[slot].map_or(p::ItemStack::EMPTY, |(item, count)| p::ItemStack {
+                item,
+                count,
+            })
+        };
+        vec![
+            (MAINHAND, stack(36 + self.selected_slot as usize)),
+            (OFFHAND, stack(45)),
+            (HEAD, stack(5)),
+            (CHEST, stack(6)),
+            (LEGS, stack(7)),
+            (FEET, stack(8)),
+        ]
     }
 
     pub fn chunk(&self) -> ChunkPos {
@@ -167,8 +299,9 @@ impl Player {
 
     pub fn abilities_packet(&self) -> p::PlayerAbilities {
         use p::abilities::*;
+        let flying = if self.flying { FLYING } else { 0 };
         let flags = match self.game_mode {
-            GameMode::Creative => INVULNERABLE | MAY_FLY | INSTABUILD,
+            GameMode::Creative => INVULNERABLE | MAY_FLY | INSTABUILD | flying,
             GameMode::Spectator => INVULNERABLE | MAY_FLY | FLYING,
             _ => 0,
         };
@@ -177,6 +310,22 @@ impl Player {
             flying_speed: 0.05,
             walking_speed: 0.1,
         }
+    }
+
+    /// Switches the game mode and tells the client.
+    pub fn set_game_mode(&mut self, mode: GameMode) {
+        self.game_mode = mode;
+        self.flying = match mode {
+            GameMode::Spectator => true,
+            GameMode::Creative => self.flying,
+            GameMode::Survival | GameMode::Adventure => false,
+        };
+        self.send(&p::GameEvent {
+            event: p::game_event::CHANGE_GAME_MODE,
+            value: f32::from(mode.id()),
+        });
+        self.send(&self.abilities_packet());
+        self.look.data_dirty = true;
     }
 
     /// Everything done for this player in one tick, on a region worker.
@@ -194,6 +343,7 @@ impl Player {
                 return;
             }
         }
+        self.update_pose(ctx);
         self.keep_alive(ctx.now);
         self.stream_chunks(ctx, out);
     }
@@ -232,11 +382,13 @@ impl Player {
             Inbound::CarriedItem(slot) => {
                 if (0..9).contains(&slot) {
                     self.selected_slot = slot as u8;
+                    self.look.equipment_dirty = true;
                 }
             }
             Inbound::CreativeSlot { slot, item } => {
                 if self.game_mode == GameMode::Creative && (0..46).contains(&slot) {
                     self.inventory[slot as usize] = item.map(|(count, id)| (id, count));
+                    self.look.equipment_dirty = true;
                 }
             }
             Inbound::ChunkBatchReceived(per_tick) => {
@@ -265,12 +417,37 @@ impl Player {
             }
             Inbound::Command(command) => out.commands.push((self.entity_id, command)),
             Inbound::ClientInformation(info) => {
+                self.set_client_options(&info);
                 let vd = i32::from(info.view_distance).clamp(2, 32);
                 if vd != self.client_view_distance {
                     self.client_view_distance = vd;
                     self.streamed_all = false;
                 }
             }
+            Inbound::PlayerCommand(action) => self.handle_player_command(action, ctx),
+            Inbound::Input(flags) => {
+                let crouching = flags & p::input::SHIFT != 0;
+                if crouching != (self.look.input & p::input::SHIFT != 0) {
+                    self.set_flag(p::data::flags::CROUCHING, crouching);
+                }
+                self.look.input = flags;
+            }
+            Inbound::Flying(flying) => {
+                // Only players allowed to fly may fly; others are corrected by the abilities packet.
+                if matches!(self.game_mode, GameMode::Creative | GameMode::Spectator) {
+                    self.flying = flying;
+                } else if flying {
+                    self.send(&self.abilities_packet());
+                }
+            }
+            Inbound::Punch => self.look.swing = true,
+            Inbound::UseItem(_) => {}
+            Inbound::ChangeGameMode(id) => match GameMode::from_id(id.clamp(0, 3) as u8) {
+                Some(mode) if self.op_level >= 2 => {
+                    out.game_mode_requests.push((self.entity_id, mode))
+                }
+                _ => {}
+            },
             Inbound::Loaded => {}
             Inbound::Closed(reason) => {
                 self.removed.get_or_insert(reason);
@@ -306,6 +483,69 @@ impl Player {
             self.pos = new;
         }
         self.on_ground = on_ground;
+    }
+
+    fn set_flag(&mut self, flag: u8, on: bool) {
+        let flags = if on {
+            self.look.shared_flags | flag
+        } else {
+            self.look.shared_flags & !flag
+        };
+        if flags != self.look.shared_flags {
+            self.look.shared_flags = flags;
+            self.look.data_dirty = true;
+        }
+    }
+
+    pub fn is_fall_flying(&self) -> bool {
+        self.look.shared_flags & p::data::flags::FALL_FLYING != 0
+    }
+
+    /// Whether the player could glide now: in the air with an elytra worn.
+    fn can_glide(&self, ctx: &TickCtx<'_>) -> bool {
+        !self.on_ground
+            && self.game_mode != GameMode::Spectator
+            && ctx
+                .elytra
+                .is_some_and(|e| self.inventory[6].is_some_and(|(item, _)| item == e))
+    }
+
+    fn handle_player_command(&mut self, action: i32, ctx: &TickCtx<'_>) {
+        use p::player_command::*;
+        match action {
+            START_SPRINTING => self.set_flag(p::data::flags::SPRINTING, true),
+            STOP_SPRINTING => self.set_flag(p::data::flags::SPRINTING, false),
+            START_FALL_FLYING => {
+                if !self.is_fall_flying() && self.can_glide(ctx) {
+                    self.set_flag(p::data::flags::FALL_FLYING, true);
+                } else {
+                    // Correct the client's prediction.
+                    self.look.data_dirty = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Ends gliding when no longer possible and derives the pose like the reference server.
+    fn update_pose(&mut self, ctx: &TickCtx<'_>) {
+        if self.is_fall_flying() && !self.can_glide(ctx) {
+            self.set_flag(p::data::flags::FALL_FLYING, false);
+        }
+        let pose = if self.is_fall_flying() {
+            p::data::pose::FALL_FLYING
+        } else if self.look.input & p::input::SHIFT != 0
+            && !self.flying
+            && self.game_mode != GameMode::Spectator
+        {
+            p::data::pose::CROUCHING
+        } else {
+            p::data::pose::STANDING
+        };
+        if pose != self.look.pose {
+            self.look.pose = pose;
+            self.look.data_dirty = true;
+        }
     }
 
     fn in_reach(&self, pos: Position) -> bool {
@@ -409,6 +649,9 @@ impl Player {
             return false;
         }
         out.block_changes.push((bp, state));
+        if u.hand.0 == 0 {
+            self.look.swing = true;
+        }
         true
     }
 
@@ -503,6 +746,18 @@ impl Player {
     pub fn wake_streaming(&mut self) {
         self.streamed_all = false;
     }
+}
+
+/// Player menu slot (5-8 armour head to feet, 9-35 main, 36-44 hotbar, 45 off hand) to the
+/// inventory index used by `SetPlayerInventory`.
+pub fn inventory_index(menu_slot: usize) -> Option<i32> {
+    Some(match menu_slot {
+        5..=8 => 39 - (menu_slot as i32 - 5),
+        9..=35 => menu_slot as i32,
+        36..=44 => menu_slot as i32 - 36,
+        45 => 40,
+        _ => return None,
+    })
 }
 
 fn replaceable(state: BlockState) -> bool {

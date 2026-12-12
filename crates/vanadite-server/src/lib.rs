@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod config;
 pub mod crash;
+pub mod forwarding;
 pub mod game;
 pub mod key_exchange;
 pub mod net;
@@ -165,6 +166,8 @@ pub fn start(config: Config, base_dir: &Path) -> anyhow::Result<RunningServer> {
                 spawn: (0, spawn_y, 0),
                 game_time: 0,
                 data_version: vanadite_data::WORLD_VERSION,
+                day_time: 0,
+                daylight_cycle: true,
             };
             vwf.save_level(&level)?;
             tracing::info!("Created a new world \"{}\" with seed {seed}", level.name);
@@ -204,7 +207,13 @@ pub fn start(config: Config, base_dir: &Path) -> anyhow::Result<RunningServer> {
         pregen.elapsed().as_millis()
     );
 
-    if !config.server.online_mode {
+    if config.proxy.mode != config::ProxyMode::None {
+        tracing::info!(
+            "Proxy forwarding ({:?}) is enabled: only players forwarded by the proxy can join; \
+             the proxy authenticates them. Keep this port unreachable from the internet.",
+            config.proxy.mode
+        );
+    } else if !config.server.online_mode {
         tracing::warn!(
             "online_mode is false: players are not authenticated and can join with any name. \
              Only use this behind a trusted proxy or on a private network."

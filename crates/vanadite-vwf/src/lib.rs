@@ -78,12 +78,16 @@ pub struct LevelData {
     pub game_time: i64,
     /// Minecraft world version that last wrote the world.
     pub data_version: i32,
+    /// Ticks of the overworld day clock (24000 per day). Version 2.
+    pub day_time: i64,
+    /// Whether the day clock advances. Version 2.
+    pub daylight_cycle: bool,
 }
 
 const LEVEL_KIND: [u8; 4] = *b"LEVL";
-const LEVEL_VERSION: u16 = 1;
+const LEVEL_VERSION: u16 = 2;
 const PLAYER_KIND: [u8; 4] = *b"PLYR";
-const PLAYER_VERSION: u16 = 1;
+const PLAYER_VERSION: u16 = 2;
 
 /// Per-player data stored in `players/<uuid>.vnd`.
 #[derive(Debug, Clone, PartialEq)]
@@ -94,6 +98,8 @@ pub struct PlayerData {
     pub rotation: (f32, f32),
     pub game_mode: u8,
     pub selected_slot: u8,
+    /// Inventory slots (menu numbering 0 to 45): slot, item name, count. Version 2.
+    pub inventory: Vec<(u8, String, u8)>,
 }
 
 /// An open VWF world directory. Holds the session lock for its lifetime.
@@ -132,7 +138,7 @@ impl VwfWorld {
         let Some((version, payload)) = read_record(&path, LEVEL_KIND)? else {
             return Ok(None);
         };
-        if version != LEVEL_VERSION {
+        if !(1..=LEVEL_VERSION).contains(&version) {
             return Err(VwfError::UnsupportedVersion { path, version });
         }
         let mut r = FieldReader(&payload);
@@ -144,6 +150,8 @@ impl VwfWorld {
                 spawn: (r.i32()?, r.i32()?, r.i32()?),
                 game_time: r.i64()?,
                 data_version: r.i32()?,
+                day_time: if version >= 2 { r.i64()? } else { 0 },
+                daylight_cycle: if version >= 2 { r.u8()? != 0 } else { true },
             })
         };
         parse().map(Some).ok_or(VwfError::Corrupt {
@@ -159,7 +167,9 @@ impl VwfWorld {
             .i32(level.spawn.1)
             .i32(level.spawn.2)
             .i64(level.game_time)
-            .i32(level.data_version);
+            .i32(level.data_version)
+            .i64(level.day_time)
+            .u8(u8::from(level.daylight_cycle));
         write_record(
             &self.root.join("level.vnd"),
             LEVEL_KIND,
@@ -178,7 +188,7 @@ impl VwfWorld {
         let Some((version, payload)) = read_record(&path, PLAYER_KIND)? else {
             return Ok(None);
         };
-        if version != PLAYER_VERSION {
+        if !(1..=PLAYER_VERSION).contains(&version) {
             return Err(VwfError::UnsupportedVersion { path, version });
         }
         let mut r = FieldReader(&payload);
@@ -190,6 +200,13 @@ impl VwfWorld {
                 rotation: (r.f32()?, r.f32()?),
                 game_mode: r.u8()?,
                 selected_slot: r.u8()?,
+                inventory: if version >= 2 {
+                    (0..r.u8()?)
+                        .map(|_| Some((r.u8()?, r.str()?, r.u8()?)))
+                        .collect::<Option<_>>()?
+                } else {
+                    Vec::new()
+                },
             })
         };
         parse().map(Some).ok_or(VwfError::Corrupt {
@@ -208,7 +225,11 @@ impl VwfWorld {
         f.f32(p.rotation.0)
             .f32(p.rotation.1)
             .u8(p.game_mode)
-            .u8(p.selected_slot);
+            .u8(p.selected_slot)
+            .u8(p.inventory.len().min(u8::MAX as usize) as u8);
+        for (slot, item, count) in p.inventory.iter().take(u8::MAX as usize) {
+            f.u8(*slot).str(item).u8(*count);
+        }
         write_record(&self.player_path(uuid), PLAYER_KIND, PLAYER_VERSION, &f.0)
     }
 
@@ -362,6 +383,8 @@ mod tests {
             spawn: (1, 70, -3),
             game_time: 1000,
             data_version: vanadite_data::WORLD_VERSION,
+            day_time: 13000,
+            daylight_cycle: false,
         };
         world.save_level(&level).expect("save");
         assert_eq!(world.load_level().expect("load"), Some(level));
@@ -372,6 +395,10 @@ mod tests {
             rotation: (90.0, -12.5),
             game_mode: 1,
             selected_slot: 4,
+            inventory: vec![
+                (36, "minecraft:stone".into(), 64),
+                (6, "minecraft:elytra".into(), 1),
+            ],
         };
         let id = "069a79f4-44e9-4726-a5be-fca90e38aaf5";
         world.save_player(id, &player).expect("save");
