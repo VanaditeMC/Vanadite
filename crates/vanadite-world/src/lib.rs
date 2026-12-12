@@ -1,0 +1,309 @@
+//! World model of Vanadite: chunks, paletted containers, generation, concurrent chunk storage
+//! and the region scheduler. This crate is independent of the network protocol and of any
+//! on-disk format; persistence plugs in through [`ChunkStorage`].
+
+pub mod chunk;
+pub mod generator;
+pub mod palette;
+pub mod region;
+pub mod store;
+
+use std::io;
+use std::sync::Arc;
+
+use vanadite_data::BlockState;
+
+pub use chunk::{BlockPos, Chunk, ChunkPos, Section};
+pub use generator::{FlatGenerator, Geometry, TerrainGenerator, WorldGenerator};
+pub use store::{ChunkEntry, ChunkStore};
+
+/// Number of biomes in the synchronized biome registry (determines direct palette width).
+pub fn biome_count() -> u32 {
+    vanadite_data::synchronized_registries()
+        .iter()
+        .find(|(name, _)| *name == "minecraft:worldgen/biome")
+        .map_or(1, |(_, entries)| entries.len() as u32)
+}
+
+/// Persistent chunk storage (implemented by the VWF crate).
+pub trait ChunkStorage: Send + Sync {
+    fn load(&self, pos: ChunkPos) -> io::Result<Option<Chunk>>;
+    /// Persists a batch of chunks atomically per region file.
+    fn save(&self, chunks: &[Chunk]) -> io::Result<()>;
+    /// Flushes everything to stable storage.
+    fn flush(&self) -> io::Result<()>;
+}
+
+/// Storage that keeps nothing (for tests and throwaway worlds).
+#[derive(Debug, Default)]
+pub struct NoStorage;
+
+impl ChunkStorage for NoStorage {
+    fn load(&self, _pos: ChunkPos) -> io::Result<Option<Chunk>> {
+        Ok(None)
+    }
+
+    fn save(&self, _chunks: &[Chunk]) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn flush(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// One dimension: loaded chunks, their generator and their storage.
+pub struct World {
+    pub name: String,
+    pub geometry: Geometry,
+    chunks: ChunkStore,
+    generator: Box<dyn WorldGenerator>,
+    storage: Box<dyn ChunkStorage>,
+}
+
+impl std::fmt::Debug for World {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("World")
+            .field("name", &self.name)
+            .field("loaded", &self.chunks.len())
+            .finish()
+    }
+}
+
+/// Which dirty chunks a save pass writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveScope {
+    /// Every dirty chunk (autosave, shutdown).
+    All,
+    /// Only dirty chunks that are being unloaded.
+    Unloading,
+}
+
+/// Result of a save pass.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SaveStats {
+    pub saved: usize,
+    pub unloaded: usize,
+}
+
+impl World {
+    pub fn new(
+        name: impl Into<String>,
+        geometry: Geometry,
+        generator: Box<dyn WorldGenerator>,
+        storage: Box<dyn ChunkStorage>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            geometry,
+            chunks: ChunkStore::new(),
+            generator,
+            storage,
+        }
+    }
+
+    pub fn chunks(&self) -> &ChunkStore {
+        &self.chunks
+    }
+
+    pub fn generator(&self) -> &dyn WorldGenerator {
+        self.generator.as_ref()
+    }
+
+    pub fn loaded_chunk(&self, pos: ChunkPos) -> Option<Arc<ChunkEntry>> {
+        self.chunks.get(pos)
+    }
+
+    /// Loads or generates every missing chunk in parallel on `pool` and returns the entries in
+    /// input order. Storage errors are returned; corrupt or unreadable chunks are never silently
+    /// replaced by freshly generated terrain.
+    pub fn ensure_chunks(
+        &self,
+        pool: &rayon::ThreadPool,
+        positions: &[ChunkPos],
+    ) -> io::Result<Vec<Arc<ChunkEntry>>> {
+        use rayon::prelude::*;
+        pool.install(|| {
+            positions
+                .par_iter()
+                .map(|&pos| self.load_or_generate(pos))
+                .collect()
+        })
+    }
+
+    /// Returns a loaded chunk, loading it from storage or generating it on the calling thread.
+    pub fn load_or_generate(&self, pos: ChunkPos) -> io::Result<Arc<ChunkEntry>> {
+        if let Some(e) = self.chunks.get(pos) {
+            return Ok(e);
+        }
+        let entry = match self.storage.load(pos)? {
+            Some(chunk) => ChunkEntry::new(chunk, false),
+            // A newly generated chunk is dirty so that it gets persisted.
+            None => ChunkEntry::new(self.generator.generate(pos), true),
+        };
+        Ok(self.chunks.insert(entry))
+    }
+
+    /// Block at a position, or `None` if its chunk is not loaded.
+    pub fn block(&self, pos: BlockPos) -> Option<BlockState> {
+        self.chunks
+            .get(pos.chunk())
+            .map(|e| e.read().block(pos.x, pos.y, pos.z))
+    }
+
+    /// Sets a block in a loaded chunk; returns the previous state, or `None` if the chunk is not
+    /// loaded or `y` is outside the world.
+    pub fn set_block(&self, pos: BlockPos, state: BlockState) -> Option<BlockState> {
+        let entry = self.chunks.get(pos.chunk())?;
+        let old = entry.read().block(pos.x, pos.y, pos.z);
+        if pos.y < self.geometry.min_y || pos.y >= self.geometry.min_y + self.geometry.height {
+            return None;
+        }
+        if old == state {
+            return Some(old);
+        }
+        entry.write().set_block(pos.x, pos.y, pos.z, state)
+    }
+
+    /// Saves dirty chunks and unloads the chunks for which `keep` returns false. With
+    /// [`SaveScope::Unloading`] only chunks that are about to be unloaded are written.
+    pub fn save(&self, scope: SaveScope, keep: impl Fn(ChunkPos) -> bool) -> io::Result<SaveStats> {
+        let mut snapshots = Vec::new();
+        let mut versions = Vec::new();
+        let mut unload = Vec::new();
+        for (pos, entry) in self.chunks.entries() {
+            let kept = keep(pos);
+            if entry.is_dirty() && (scope == SaveScope::All || !kept) {
+                let v = entry.version();
+                snapshots.push(entry.read().clone());
+                versions.push((entry.clone(), v));
+            }
+            if !kept {
+                unload.push(pos);
+            }
+        }
+        if !snapshots.is_empty() {
+            self.storage.save(&snapshots)?;
+            self.storage.flush()?;
+        }
+        for (entry, v) in versions {
+            entry.mark_saved(v);
+        }
+        // Only clean, unreferenced chunks are dropped; a chunk modified after the snapshot stays
+        // loaded and is written by the next pass.
+        let unloaded = unload
+            .into_iter()
+            .filter(|&pos| self.chunks.remove_if_idle(pos))
+            .count();
+        Ok(SaveStats {
+            saved: snapshots.len(),
+            unloaded,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use parking_lot::Mutex;
+    use std::collections::HashMap;
+
+    #[derive(Default)]
+    struct MemStorage(Mutex<HashMap<ChunkPos, Chunk>>);
+
+    impl ChunkStorage for Arc<MemStorage> {
+        fn load(&self, pos: ChunkPos) -> io::Result<Option<Chunk>> {
+            Ok(self.0.lock().get(&pos).cloned())
+        }
+        fn save(&self, chunks: &[Chunk]) -> io::Result<()> {
+            let mut m = self.0.lock();
+            for c in chunks {
+                m.insert(c.pos, c.clone());
+            }
+            Ok(())
+        }
+        fn flush(&self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn geometry() -> Geometry {
+        Geometry {
+            min_y: -64,
+            height: 384,
+            sea_level: 63,
+            biome: 0,
+        }
+    }
+
+    #[test]
+    fn parallel_generation_saves_and_reloads() {
+        let storage = Arc::new(MemStorage::default());
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .expect("pool");
+        let world = World::new(
+            "overworld",
+            geometry(),
+            Box::new(TerrainGenerator::new(1, geometry())),
+            Box::new(storage.clone()),
+        );
+        let positions: Vec<ChunkPos> = (-5..5)
+            .flat_map(|x| (-5..5).map(move |z| ChunkPos::new(x, z)))
+            .collect();
+        world.ensure_chunks(&pool, &positions).expect("generate");
+        assert_eq!(world.chunks().len(), 100);
+
+        let glass = vanadite_data::default_state("minecraft:glass");
+        assert!(world.set_block(BlockPos::new(3, 200, 3), glass).is_some());
+        let stats = world.save(SaveScope::All, |_| false).expect("save");
+        assert_eq!(stats.saved, 100);
+        assert_eq!(world.chunks().len(), 0);
+
+        let world2 = World::new(
+            "overworld",
+            geometry(),
+            Box::new(FlatGenerator::new(geometry())),
+            Box::new(storage.clone()),
+        );
+        world2
+            .ensure_chunks(&pool, &[ChunkPos::new(0, 0)])
+            .expect("load");
+        assert_eq!(
+            world2.block(BlockPos::new(3, 200, 3)),
+            Some(glass),
+            "stored chunk wins over generator"
+        );
+    }
+
+    #[test]
+    fn set_block_outside_world_is_rejected() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .expect("pool");
+        let world = World::new(
+            "w",
+            geometry(),
+            Box::new(FlatGenerator::new(geometry())),
+            Box::new(NoStorage),
+        );
+        world
+            .ensure_chunks(&pool, &[ChunkPos::new(0, 0)])
+            .expect("gen");
+        assert_eq!(
+            world.set_block(BlockPos::new(0, 320, 0), BlockState::AIR),
+            None
+        );
+        assert_eq!(
+            world.set_block(BlockPos::new(0, -65, 0), BlockState::AIR),
+            None
+        );
+        assert_eq!(
+            world.set_block(BlockPos::new(99, 0, 0), BlockState::AIR),
+            None,
+            "not loaded"
+        );
+    }
+}
