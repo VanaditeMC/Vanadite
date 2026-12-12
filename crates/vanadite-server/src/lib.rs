@@ -22,7 +22,8 @@ use anyhow::{Context, bail};
 use vanadite_vwf::{LevelData, VwfWorld};
 use vanadite_world::region::RegionExecutor;
 use vanadite_world::{
-    ChunkPos, FlatGenerator, Geometry, SaveScope, TerrainGenerator, World, WorldGenerator,
+    ChunkPos, FlatGenerator, Geometry, OverworldGenerator, SaveScope, TerrainGenerator, World,
+    WorldGenerator,
 };
 
 use crate::config::{Config, GeneratorKind};
@@ -159,12 +160,12 @@ pub fn start(config: Config, base_dir: &Path) -> anyhow::Result<RunningServer> {
         None => {
             let seed = config.seed().unwrap_or_else(random_seed);
             let generator = make_generator(config.world.generator.name(), seed, geometry);
-            let spawn_y = generator.spawn_height(0, 0);
+            let spawn = generator.find_spawn();
             let level = LevelData {
                 name: config.world.directory.clone(),
                 seed,
                 generator: config.world.generator.name().into(),
-                spawn: (0, spawn_y, 0),
+                spawn,
                 game_time: 0,
                 data_version: vanadite_data::WORLD_VERSION,
                 day_time: 0,
@@ -296,7 +297,8 @@ pub fn start(config: Config, base_dir: &Path) -> anyhow::Result<RunningServer> {
 fn make_generator(name: &str, seed: i64, geometry: Geometry) -> Box<dyn WorldGenerator> {
     match name {
         n if n == GeneratorKind::Flat.name() => Box::new(FlatGenerator::new(geometry)),
-        _ => Box::new(TerrainGenerator::new(seed, geometry)),
+        n if n == GeneratorKind::Terrain.name() => Box::new(TerrainGenerator::new(seed, geometry)),
+        _ => Box::new(OverworldGenerator::new(seed, geometry)),
     }
 }
 

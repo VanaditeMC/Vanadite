@@ -35,7 +35,7 @@ client.
 | Feature | Status | Notes |
 | --- | --- | --- |
 | Joining the world | 🟡 | Tested with the simulated client. Manually verified once with a real 26.4 client (Fabric with client-side performance mods), in online mode on Windows. |
-| Chunk streaming and unloading | 🟡 | Chunks are sent in batches at the rate the client reports. Light: sky light only, propagating straight down. Block light is always zero. |
+| Chunk streaming and unloading | 🟡 | Chunks are sent in batches at the rate the client reports. Light: sky light only, propagating straight down; plants and glass let it through, water, ice and leaves dim it. Block light is always zero. |
 | Movement | 🟡 | Positions are accepted with a basic sanity check: at most 100 blocks per packet, and the position must be finite. There is no collision or speed validation. |
 | Other players visible as entities | 🟡 | Movement, head rotation, sneaking, sprinting, arm swings, held items, armour, skin layers and elytra gliding. The packet layouts were decoded with the official codecs, and an integration test covers spawning, movement, gliding and despawning. Not yet confirmed with two real clients. |
 | Elytra | 🟡 | The server sets and clears the gliding state like the reference. Durability and fireworks are not implemented. Not yet confirmed with a real client. |
@@ -61,7 +61,7 @@ client.
 | --- | --- | --- |
 | Vanadite World Format (VWF) chunk storage | 🟢 | Tests cover crash recovery (torn table writes, unpublished data), checksum detection, compaction and a round trip of all block states. |
 | Level and player data (VWF) | 🟡 | Stores the seed, spawn point, game time, time of day, and each player's position, rotation, game mode, selected slot and inventory. |
-| World generation | 🟡 | Vanadite's own deterministic terrain and a flat generator. Not vanilla terrain: no caves, structures, trees or biomes besides plains. |
+| World generation | 🟡 | Vanadite's own deterministic generator (`normal`, the default for new worlds): 27 vanilla biomes chosen from climate noise, oceans, rivers, mountains, caves with lava at the bottom, ores and stone variants, five tree types, plants, snow and ice. It is not vanilla terrain for a seed, and there are no structures, aquifers, lakes or the remaining biomes. Tests cover determinism, trees crossing chunk borders, dry spawn points and that oceans, trees, caves and ores occur. Worlds created with the older `terrain` generator keep it. |
 | Vanilla-identical world generation | ⚪ | |
 | Anvil (`.mca`) import/export | ⚪ | Planned (phase 4). |
 | Autosave and clean shutdown | 🟡 | Autosave runs in the background. Shutdown is tested by the integration test's restart. |

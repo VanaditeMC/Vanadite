@@ -150,6 +150,9 @@ impl GameMode {
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum GeneratorKind {
+    /// Biomes, rivers, mountains, caves, ores and trees.
+    Normal,
+    /// The first, simpler height-field generator (kept for worlds created with it).
     Terrain,
     Flat,
 }
@@ -157,6 +160,7 @@ pub enum GeneratorKind {
 impl GeneratorKind {
     pub fn name(self) -> &'static str {
         match self {
+            GeneratorKind::Normal => "normal",
             GeneratorKind::Terrain => "terrain",
             GeneratorKind::Flat => "flat",
         }
@@ -184,7 +188,7 @@ impl Default for WorldSection {
         Self {
             directory: "world".into(),
             seed: String::new(),
-            generator: GeneratorKind::Terrain,
+            generator: GeneratorKind::Normal,
             autosave_interval_seconds: 300,
             compression_level: 4,
         }
@@ -217,8 +221,10 @@ default_game_mode = "creative"
 directory = "world"
 # Empty for a random seed. Only used when the world is created.
 seed = ""
-# "terrain" (Vanadite's own hills and oceans; not vanilla terrain yet) or "flat".
-generator = "terrain"
+# Only used when the world is created. "normal": Vanadite's own biome generator with rivers,
+# mountains, caves, ores and trees (not vanilla terrain). "flat": superflat. "terrain": the
+# older, simpler generator.
+generator = "normal"
 autosave_interval_seconds = 300
 # zlib level 0-9 for stored chunks.
 compression_level = 4

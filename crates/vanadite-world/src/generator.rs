@@ -13,6 +13,10 @@ pub trait WorldGenerator: Send + Sync {
     fn generate(&self, pos: ChunkPos) -> Chunk;
     /// A safe spawn height (y of the first air block) at the given column.
     fn spawn_height(&self, x: i32, z: i32) -> i32;
+    /// A suitable world spawn: x, the y of the first free block, z.
+    fn find_spawn(&self) -> (i32, i32, i32) {
+        (0, self.spawn_height(0, 0), 0)
+    }
 }
 
 /// Dimension geometry shared by generators.
@@ -166,7 +170,7 @@ impl WorldGenerator for TerrainGenerator {
     }
 }
 
-fn hash3(x: i32, y: i32, z: i32) -> u64 {
+pub(crate) fn hash3(x: i32, y: i32, z: i32) -> u64 {
     let mut h = (x as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
         ^ (y as u64).wrapping_mul(0xc2b2_ae3d_27d4_eb4f)
         ^ (z as u64).wrapping_mul(0x1656_67b1_9e37_79f9);
@@ -242,6 +246,82 @@ impl Noise2d {
         for o in 0..octaves {
             let off = f64::from(o) * 17.31;
             sum += self.sample(x * freq + off, y * freq - off) * amp;
+            norm += amp;
+            amp *= 0.5;
+            freq *= 2.0;
+        }
+        sum / norm
+    }
+}
+
+/// 3D gradient (Perlin-style) noise with a seeded permutation table.
+#[derive(Debug, Clone)]
+pub struct Noise3d {
+    perm: [u8; 512],
+}
+
+impl Noise3d {
+    pub fn new(seed: u64) -> Self {
+        Self {
+            perm: Noise2d::new(seed).perm,
+        }
+    }
+
+    fn grad(hash: u8, x: f64, y: f64, z: f64) -> f64 {
+        // The twelve cube edge directions (four repeated to fill 16 entries).
+        match hash & 15 {
+            0 | 12 => x + y,
+            1 | 14 => -x + y,
+            2 => x - y,
+            3 => -x - y,
+            4 => x + z,
+            5 => -x + z,
+            6 => x - z,
+            7 => -x - z,
+            8 => y + z,
+            9 | 13 => -y + z,
+            10 => y - z,
+            _ => -y - z,
+        }
+    }
+
+    /// Noise in roughly -1..1.
+    pub fn sample(&self, x: f64, y: f64, z: f64) -> f64 {
+        let (xf, yf, zf) = (x.floor(), y.floor(), z.floor());
+        let xi = (xf as i64 & 255) as usize;
+        let yi = (yf as i64 & 255) as usize;
+        let zi = (zf as i64 & 255) as usize;
+        let (dx, dy, dz) = (x - xf, y - yf, z - zf);
+        let fade = |t: f64| t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+        let (u, v, w) = (fade(dx), fade(dy), fade(dz));
+        let p = &self.perm;
+        let a = p[xi] as usize + yi;
+        let b = p[xi + 1] as usize + yi;
+        let (aa, ab) = (p[a] as usize + zi, p[a + 1] as usize + zi);
+        let (ba, bb) = (p[b] as usize + zi, p[b + 1] as usize + zi);
+        let lerp = |a: f64, b: f64, t: f64| a + t * (b - a);
+        let g = |h: usize, x: f64, y: f64, z: f64| Self::grad(p[h], x, y, z);
+        let x1 = lerp(g(aa, dx, dy, dz), g(ba, dx - 1.0, dy, dz), u);
+        let x2 = lerp(g(ab, dx, dy - 1.0, dz), g(bb, dx - 1.0, dy - 1.0, dz), u);
+        let x3 = lerp(
+            g(aa + 1, dx, dy, dz - 1.0),
+            g(ba + 1, dx - 1.0, dy, dz - 1.0),
+            u,
+        );
+        let x4 = lerp(
+            g(ab + 1, dx, dy - 1.0, dz - 1.0),
+            g(bb + 1, dx - 1.0, dy - 1.0, dz - 1.0),
+            u,
+        );
+        lerp(lerp(x1, x2, v), lerp(x3, x4, v), w).clamp(-1.0, 1.0)
+    }
+
+    /// Fractal sum of `octaves` octaves, normalized to about -1..1.
+    pub fn fbm(&self, x: f64, y: f64, z: f64, octaves: u32) -> f64 {
+        let (mut sum, mut amp, mut freq, mut norm) = (0.0, 1.0, 1.0, 0.0);
+        for o in 0..octaves {
+            let off = f64::from(o) * 19.19;
+            sum += self.sample(x * freq + off, y * freq, z * freq - off) * amp;
             norm += amp;
             amp *= 0.5;
             freq *= 2.0;

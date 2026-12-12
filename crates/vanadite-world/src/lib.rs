@@ -4,6 +4,7 @@
 
 pub mod chunk;
 pub mod generator;
+pub mod overworld;
 pub mod palette;
 pub mod region;
 pub mod store;
@@ -15,6 +16,7 @@ use vanadite_data::BlockState;
 
 pub use chunk::{BlockPos, Chunk, ChunkPos, Section};
 pub use generator::{FlatGenerator, Geometry, TerrainGenerator, WorldGenerator};
+pub use overworld::OverworldGenerator;
 pub use store::{ChunkEntry, ChunkStore};
 
 /// Number of biomes in the synchronized biome registry (determines direct palette width).

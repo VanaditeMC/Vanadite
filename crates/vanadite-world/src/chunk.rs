@@ -197,6 +197,24 @@ impl Chunk {
         Some(self.sections[s].set(lx, ly, lz, state))
     }
 
+    /// Sets the biome of the 4×4×4 cell containing the given block (x/z are reduced to the column).
+    pub fn set_biome(&mut self, x: i32, y: i32, z: i32, biome: u32) {
+        if let Some((lx, ly, lz, s)) = self.locate(x, y, z) {
+            let index = ((ly >> 2) * 4 + (lz >> 2)) * 4 + (lx >> 2);
+            self.sections[s].biomes.set(index, biome);
+        }
+    }
+
+    /// Biome of the 4×4×4 cell containing the given block.
+    pub fn biome(&self, x: i32, y: i32, z: i32) -> Option<u32> {
+        let (lx, ly, lz, s) = self.locate(x, y, z)?;
+        Some(
+            self.sections[s]
+                .biomes
+                .get(((ly >> 2) * 4 + (lz >> 2)) * 4 + (lx >> 2)),
+        )
+    }
+
     /// Y of the block above the highest block matching `pred`, per column (x fastest), or `min_y`.
     fn heights(&self, pred: impl Fn(BlockState) -> bool) -> [i32; 256] {
         let mut out = [self.min_y; 256];
@@ -236,8 +254,9 @@ impl Chunk {
     }
 
     /// Sky light per section from one below to one above the world (len = sections + 2).
-    /// `None` means "all zero". Light travels straight down; water dims it by one per block and
-    /// any other non-air block stops it. Horizontal propagation is not modelled yet.
+    /// `None` means "all zero". Light travels straight down: plants, glass and similar blocks let
+    /// it through, water, ice and leaves dim it by one per block, and other blocks stop it.
+    /// Horizontal propagation is not modelled yet.
     pub fn sky_light(&self) -> Vec<Option<Box<[u8; 2048]>>> {
         let n = self.sections.len();
         let mut out: Vec<Option<Box<[u8; 2048]>>> = (0..n + 2).map(|_| None).collect();
@@ -254,10 +273,10 @@ impl Chunk {
                         if level[col] > 0 && !section.is_empty() {
                             let s = section.get(x, y, z);
                             if !s.is_air() {
-                                level[col] = if s.fluid() == Fluid::Water {
-                                    level[col].saturating_sub(1)
-                                } else {
-                                    0
+                                level[col] = match sky_filter(s) {
+                                    Filter::Clear => level[col],
+                                    Filter::Dim => level[col].saturating_sub(1),
+                                    Filter::Opaque => 0,
                                 };
                             }
                         }
@@ -335,4 +354,89 @@ mod tests {
         let top = light[24].as_ref().expect("lit");
         assert_eq!(top[0] & 0xf, 15);
     }
+}
+
+/// How a block affects sky light passing down through it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Filter {
+    Clear,
+    Dim,
+    Opaque,
+}
+
+/// Sky-light behaviour by block, derived once from block names. This is an approximation until
+/// per-block light properties come from the data generator.
+fn sky_filter(state: BlockState) -> Filter {
+    static TABLE: std::sync::OnceLock<Vec<Filter>> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        (0..BlockState::count())
+            .map(|id| {
+                let s = BlockState(id);
+                let name = s.block().name.trim_start_matches("minecraft:");
+                if s.fluid() == Fluid::Water || name.ends_with("leaves") || name == "ice" || name == "frosted_ice" {
+                    Filter::Dim
+                } else if is_clear(name) {
+                    Filter::Clear
+                } else {
+                    Filter::Opaque
+                }
+            })
+            .collect()
+    });
+    table
+        .get(state.0 as usize)
+        .copied()
+        .unwrap_or(Filter::Opaque)
+}
+
+fn is_clear(name: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "air",
+        "cave_air",
+        "void_air",
+        "short_grass",
+        "tall_grass",
+        "fern",
+        "large_fern",
+        "dead_bush",
+        "bush",
+        "sugar_cane",
+        "cactus",
+        "snow",
+        "vine",
+        "dandelion",
+        "poppy",
+        "blue_orchid",
+        "allium",
+        "azure_bluet",
+        "oxeye_daisy",
+        "cornflower",
+        "lily_of_the_valley",
+        "sunflower",
+        "lilac",
+        "rose_bush",
+        "peony",
+        "lily_pad",
+        "kelp",
+        "kelp_plant",
+        "seagrass",
+        "tall_seagrass",
+        "ladder",
+        "lever",
+        "torch",
+        "wall_torch",
+        "redstone_wire",
+    ];
+    EXACT.contains(&name)
+        || name.contains("glass")
+        || name.ends_with("_sapling")
+        || name.ends_with("_tulip")
+        || name.ends_with("_torch")
+        || name.ends_with("_button")
+        || name.ends_with("_pressure_plate")
+        || name.ends_with("_sign")
+        || name.ends_with("rail")
+        || name.ends_with("_carpet")
+        || name.ends_with("_fence")
+        || name.ends_with("_fence_gate")
 }

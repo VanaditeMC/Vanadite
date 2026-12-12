@@ -24,8 +24,8 @@ version manifest. This build targets **Minecraft 26.4 (protocol 778)**.
 - Configuration phase with the vanilla registries and tags.
 - Joining the world, chunk streaming, movement, tab list and chat.
 - Breaking and placing blocks (creative mode; survival breaking is basic).
-- Vanadite's own world generator (hills, oceans, beaches; this is **not** vanilla terrain)
-  and a flat generator.
+- Vanadite's own world generator with biomes, rivers, mountains, caves, ores and trees (this is
+  **not** vanilla terrain) and a flat generator.
 - The Vanadite World Format (VWF, `.vnd`): crash-safe, checksummed and compressed chunk
   storage. See the [specification](docs/vwf/SPEC.md).
 - Players are grouped into regions that are ticked in parallel on a worker pool.
