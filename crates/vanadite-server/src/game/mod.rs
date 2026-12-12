@@ -6,7 +6,10 @@ mod command_tree;
 mod commands;
 mod entities;
 pub mod io;
+mod items;
+mod loot;
 pub mod metrics;
+mod physics;
 pub mod player;
 pub mod plugins;
 mod storage;
@@ -69,6 +72,9 @@ pub struct Game {
     failed: HashSet<ChunkPos>,
     players: Vec<Player>,
     next_entity_id: i32,
+    items: Vec<items::ItemEntity>,
+    item_entity_type: i32,
+    rng: loot::Rng,
     storage: StorageThread,
     metrics: Metrics,
     region_config: RegionConfig,
@@ -135,6 +141,17 @@ impl Game {
             failed: HashSet::new(),
             players: Vec::new(),
             next_entity_id: 1,
+            items: Vec::new(),
+            item_entity_type: vanadite_data::static_registry_id(
+                "minecraft:entity_type",
+                "minecraft:item",
+            )
+            .map_or(0, |i| i as i32),
+            rng: loot::Rng::new(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(1, |d| d.as_nanos() as u64),
+            ),
             storage,
             metrics: Metrics::default(),
             region_config: RegionConfig::default(),
@@ -187,6 +204,7 @@ impl Game {
         self.collect_chunk_results();
         self.plugins_tick();
         self.tick_regions(now);
+        self.tick_items();
         self.remove_disconnected();
 
         if now.duration_since(self.last_autosave)
@@ -269,6 +287,11 @@ impl Game {
         for change in out.player_blocks {
             if self.check_player_block(&change) {
                 self.player_block_changed(&change);
+            }
+        }
+        for (entity_id, item, count) in out.thrown {
+            if let Some(i) = self.players.iter().position(|p| p.entity_id == entity_id) {
+                self.throw_item(i, item, count);
             }
         }
         for (entity_id, message) in out.chat {
@@ -521,6 +544,9 @@ impl Game {
         let (gone, stay): (Vec<Player>, Vec<Player>) = std::mem::take(&mut self.players)
             .into_iter()
             .partition(|p| p.removed.is_some());
+        for player in &gone {
+            self.forget_items_for(player.entity_id);
+        }
         self.players = stay;
         self.plugins_quit(&gone);
         let mut data = Vec::new();

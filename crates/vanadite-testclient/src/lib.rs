@@ -57,6 +57,8 @@ pub struct TestClient {
     pub inventory: HashMap<i32, (i32, i32)>,
     /// Last game mode set by the server.
     pub game_mode: Option<u8>,
+    /// Highest block change sequence the server acknowledged.
+    pub acked_sequence: i32,
 }
 
 impl TestClient {
@@ -83,6 +85,7 @@ impl TestClient {
             op_level: None,
             command_trees: 0,
             reconfigurations: 0,
+            acked_sequence: 0,
             inventory: HashMap::new(),
             game_mode: None,
         })
@@ -343,6 +346,10 @@ impl TestClient {
                 }
             }
             cb::COMMANDS => self.command_trees += 1,
+            cb::BLOCK_CHANGED_ACK => {
+                let ack = p::BlockChangedAck::from_body(&r.body)?;
+                self.acked_sequence = self.acked_sequence.max(ack.sequence.0);
+            }
             cb::SET_PLAYER_INVENTORY => {
                 let s = p::SetPlayerInventory::from_body(&r.body)?;
                 if s.item.count > 0 {

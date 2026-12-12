@@ -730,6 +730,17 @@ fn gameplay(generated: &Path, properties: &Path) -> Result<Value> {
     }
     obj.insert("block_loot".into(), Value::Object(loot));
 
+    let mut predicates = Map::new();
+    let dir = generated.join("data").join("minecraft").join("predicate");
+    let mut files = Vec::new();
+    collect_files(&dir, &mut files)?;
+    for path in files {
+        let name = path.strip_prefix(&dir)?.with_extension("");
+        let name = name.to_string_lossy().replace('\\', "/");
+        predicates.insert(format!("minecraft:{name}"), read_json(&path)?);
+    }
+    obj.insert("predicates".into(), Value::Object(predicates));
+
     let mut recipes = Map::new();
     let dir = generated.join("data").join("minecraft").join("recipe");
     let mut files = Vec::new();

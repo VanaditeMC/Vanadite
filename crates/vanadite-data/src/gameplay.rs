@@ -153,6 +153,7 @@ struct Data {
     shapes: Vec<Vec<[f64; 6]>>,
     items: HashMap<String, ItemData>,
     loot: HashMap<String, Value>,
+    predicates: HashMap<String, Value>,
     recipes: Vec<(String, Value)>,
 }
 
@@ -224,6 +225,10 @@ fn parse(v: &Value) -> Data {
         .as_object()
         .map(|m| m.iter().map(|(k, l)| (k.clone(), l.clone())).collect())
         .unwrap_or_default();
+    let predicates = v["predicates"]
+        .as_object()
+        .map(|m| m.iter().map(|(k, p)| (k.clone(), p.clone())).collect())
+        .unwrap_or_default();
     let recipes = v["recipes"]
         .as_object()
         .map(|m| m.iter().map(|(k, r)| (k.clone(), r.clone())).collect())
@@ -234,6 +239,7 @@ fn parse(v: &Value) -> Data {
         shapes,
         items,
         loot,
+        predicates,
         recipes,
     }
 }
@@ -381,6 +387,11 @@ pub fn item(name: &str) -> Option<&'static ItemData> {
 /// The loot table of a block, as in the data pack.
 pub fn block_loot(name: &str) -> Option<&'static Value> {
     data().loot.get(name)
+}
+
+/// A predicate file of the data pack (referenced from loot tables by name).
+pub fn predicate(name: &str) -> Option<&'static Value> {
+    data().predicates.get(name)
 }
 
 /// All supported recipes, as in the data pack, sorted by name.

@@ -309,7 +309,39 @@ impl Game {
             self.broadcast_block(pos, new);
             positions.push(pos);
         }
+        if let Some(tool) = change.drops {
+            let tool = tool.and_then(super::player::item_name);
+            self.drop_block_loot(change.pos, change.old, tool);
+            for &(pos, old, _) in &change.also {
+                self.drop_block_loot(pos, old, tool);
+            }
+        }
         self.after_block_changes(&positions);
+    }
+
+    /// Spawns the items a broken block drops. Blocks that need a tool drop nothing without one.
+    pub(super) fn drop_block_loot(
+        &mut self,
+        pos: BlockPos,
+        state: vanadite_data::BlockState,
+        tool: Option<&str>,
+    ) {
+        let physics = state.physics();
+        let block = state.block().name;
+        if physics.requires_tool
+            && !tool
+                .and_then(vanadite_data::gameplay::item)
+                .and_then(|i| i.tool.as_ref())
+                .is_some_and(|t| t.correct_for(block))
+        {
+            return;
+        }
+        let ctx = super::loot::LootContext { block: state, tool };
+        for (item, count) in super::loot::block_drops(&ctx, &mut self.rng) {
+            if let Some(id) = super::player::item_id(&item) {
+                self.drop_at_block(pos, id, count);
+            }
+        }
     }
 
     /// Runs neighbour updates for changed positions and broadcasts their results.
@@ -317,6 +349,9 @@ impl Game {
         let updates = super::blocks::neighbor_updates(&*self.world, positions);
         for update in updates {
             self.broadcast_block(update.pos, update.new);
+            if update.broken {
+                self.drop_block_loot(update.pos, update.old, None);
+            }
         }
     }
 }

@@ -396,6 +396,7 @@ packet!(
     data: VarInt,
 });
 packet!(RemoveEntities = cb::REMOVE_ENTITIES; { entity_ids: Vec<VarInt> });
+packet!(TakeItemEntity = cb::TAKE_ITEM_ENTITY; { item_id: VarInt, collector_id: VarInt, amount: VarInt });
 packet!(
     /// Absolute position and rotation of an entity. `path_type` 0 is a linear path.
     EntityPositionSync = cb::ENTITY_POSITION_SYNC; {
@@ -446,6 +447,15 @@ pub mod data {
     pub const BYTE: i32 = 0;
     pub const POSE: i32 = 20;
     pub const HUMANOID_ARM: i32 = 42;
+    pub const INT: i32 = 1;
+    pub const FLOAT: i32 = 3;
+    pub const ITEM_STACK: i32 = 7;
+    pub const BOOLEAN: i32 = 8;
+
+    /// `ItemEntity`: the item stack.
+    pub const ITEM: u8 = 8;
+    /// `LivingEntity`: health.
+    pub const HEALTH: u8 = 9;
 
     /// `Entity`: bit flags, see [`flags`].
     pub const SHARED_FLAGS: u8 = 0;
@@ -474,6 +484,21 @@ impl EntityData {
         self.0.push(index);
         write_var_int(&mut self.0, data::BYTE);
         self.0.push(value);
+        self
+    }
+
+    /// An item stack entry.
+    pub fn item_stack(mut self, index: u8, stack: ItemStack) -> Self {
+        self.0.push(index);
+        write_var_int(&mut self.0, data::ITEM_STACK);
+        stack.encode(&mut self.0);
+        self
+    }
+
+    pub fn float(mut self, index: u8, value: f32) -> Self {
+        self.0.push(index);
+        write_var_int(&mut self.0, data::FLOAT);
+        self.0.extend_from_slice(&value.to_be_bytes());
         self
     }
 
@@ -506,8 +531,12 @@ impl Decode for EntityData {
             let serializer = r.var_int()?;
             write_var_int(&mut raw, serializer);
             match serializer {
-                data::BYTE => raw.push(r.u8()?),
-                data::POSE | data::HUMANOID_ARM | 1 => write_var_int(&mut raw, r.var_int()?),
+                data::BYTE | data::BOOLEAN => raw.push(r.u8()?),
+                data::POSE | data::HUMANOID_ARM | data::INT => {
+                    write_var_int(&mut raw, r.var_int()?)
+                }
+                data::FLOAT => raw.extend_from_slice(&f32::decode(r)?.to_be_bytes()),
+                data::ITEM_STACK => ItemStack::decode(r)?.encode(&mut raw),
                 _ => return Err(ProtocolError::InvalidValue("entity data serializer")),
             }
         }
@@ -720,6 +749,10 @@ pub mod action {
     pub const START_DESTROY_BLOCK: i32 = 0;
     pub const ABORT_DESTROY_BLOCK: i32 = 1;
     pub const STOP_DESTROY_BLOCK: i32 = 2;
+    pub const DROP_ALL_ITEMS: i32 = 3;
+    pub const DROP_ITEM: i32 = 4;
+    pub const RELEASE_USE_ITEM: i32 = 5;
+    pub const SWAP_ITEM_WITH_OFFHAND: i32 = 6;
 }
 
 packet!(PlayerAction = sb::PLAYER_ACTION; { status: VarInt, pos: Position, face: u8, sequence: VarInt });

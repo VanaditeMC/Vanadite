@@ -56,6 +56,8 @@ pub struct Outbox {
     pub game_mode_requests: Vec<(i32, GameMode)>,
     /// Containers and workstations players opened: (entity id, kind, position).
     pub open_menus: Vec<(i32, &'static str, BlockPos)>,
+    /// Items thrown by players: (entity id, item, count).
+    pub thrown: Vec<(i32, i32, i32)>,
 }
 
 /// A block a player changed this tick.
@@ -67,6 +69,8 @@ pub struct PlayerBlock {
     pub new: BlockState,
     /// Further blocks changed with it (the other half of a door or bed): (pos, old, new).
     pub also: Vec<(BlockPos, BlockState, BlockState)>,
+    /// Set when the block drops items (survival): the item used to break it.
+    pub drops: Option<Option<i32>>,
 }
 
 #[derive(Debug)]
@@ -109,6 +113,10 @@ pub struct Player {
     pub address: String,
     /// Entity state seen by other players.
     pub look: Look,
+    /// Health points (20 is full).
+    pub health: f32,
+    /// Block being mined in survival: position, start and progress per tick.
+    pub digging: Option<(BlockPos, Instant, f32)>,
     /// Entity ids of the other players this client currently has spawned.
     pub tracked: HashSet<i32>,
 }
@@ -196,6 +204,8 @@ impl Player {
                 synced: (pos, rot, false),
             },
             tracked: HashSet::new(),
+            health: 20.0,
+            digging: None,
         }
     }
 
@@ -401,6 +411,10 @@ impl Player {
         }
     }
 
+    pub fn is_dead(&self) -> bool {
+        self.health <= 0.0
+    }
+
     /// Switches the game mode and tells the client.
     pub fn set_game_mode(&mut self, mode: GameMode) {
         self.game_mode = mode;
@@ -475,7 +489,12 @@ impl Player {
                 }
             }
             Inbound::CreativeSlot { slot, item } => {
-                if self.game_mode == GameMode::Creative && (0..46).contains(&slot) {
+                if self.game_mode == GameMode::Creative
+                    && slot == -1
+                    && let Some((count, id)) = item
+                {
+                    out.thrown.push((self.entity_id, id, count));
+                } else if self.game_mode == GameMode::Creative && (0..46).contains(&slot) {
                     self.inventory[slot as usize] = item.map(|(count, id)| (id, count));
                     self.look.equipment_dirty = true;
                 }
@@ -644,18 +663,77 @@ impl Player {
     }
 
     fn handle_action(&mut self, a: &p::PlayerAction, ctx: &TickCtx<'_>, out: &mut Outbox) {
-        let breaks = match (a.status.0, self.game_mode) {
-            (p::action::START_DESTROY_BLOCK, GameMode::Creative) => true,
-            (p::action::STOP_DESTROY_BLOCK, GameMode::Survival) => true,
-            (
-                p::action::START_DESTROY_BLOCK
-                | p::action::ABORT_DESTROY_BLOCK
-                | p::action::STOP_DESTROY_BLOCK,
-                _,
-            ) => false,
+        use p::action::*;
+        match a.status.0 {
+            DROP_ALL_ITEMS | DROP_ITEM => {
+                if self.game_mode != GameMode::Spectator && !self.is_dead() {
+                    let slot = self.hand_slot(0);
+                    if let Some((item, count)) = self.inventory[slot] {
+                        let n = if a.status.0 == DROP_ALL_ITEMS {
+                            count
+                        } else {
+                            1
+                        };
+                        self.take_from_slot(slot, n);
+                        self.send_slots(&[slot]);
+                        out.thrown.push((self.entity_id, item, n));
+                    }
+                }
+                return;
+            }
+            SWAP_ITEM_WITH_OFFHAND => {
+                if self.game_mode != GameMode::Spectator {
+                    let slot = self.hand_slot(0);
+                    self.inventory.swap(slot, 45);
+                    self.look.equipment_dirty = true;
+                    self.send_slots(&[slot, 45]);
+                }
+                return;
+            }
+            START_DESTROY_BLOCK | ABORT_DESTROY_BLOCK | STOP_DESTROY_BLOCK => {}
             _ => return,
-        };
+        }
         let bp = BlockPos::new(a.pos.x, a.pos.y, a.pos.z);
+        let held = self.inventory[self.hand_slot(0)].and_then(|(item, _)| item_name(item));
+        let breaks = match (a.status.0, self.game_mode) {
+            (START_DESTROY_BLOCK, GameMode::Creative) => held
+                .and_then(vanadite_data::gameplay::item)
+                .and_then(|i| i.tool.as_ref())
+                .is_none_or(|t| t.can_destroy_blocks_in_creative),
+            (START_DESTROY_BLOCK, GameMode::Survival) => {
+                let progress = ctx
+                    .world
+                    .block(bp)
+                    .map_or(0.0, |s| self.mining_progress(s, held, ctx));
+                if progress >= 1.0 {
+                    true
+                } else {
+                    self.digging = Some((bp, ctx.now, progress));
+                    false
+                }
+            }
+            (STOP_DESTROY_BLOCK, GameMode::Survival) => match self.digging.take() {
+                Some((pos, started, progress)) if pos == bp => {
+                    // Vanilla accepts 70 % of the expected time to allow for latency.
+                    let ticks = ctx.now.duration_since(started).as_secs_f32() * 20.0 + 1.0;
+                    ticks * progress >= 0.7
+                }
+                _ => false,
+            },
+            (ABORT_DESTROY_BLOCK, _) => {
+                self.digging = None;
+                false
+            }
+            _ => false,
+        };
+        let rejected = matches!(a.status.0, STOP_DESTROY_BLOCK) && !breaks
+            || a.status.0 == START_DESTROY_BLOCK && self.game_mode == GameMode::Creative && !breaks;
+        if rejected && let Some(actual) = ctx.world.block(bp) {
+            self.send(&p::BlockUpdate {
+                pos: a.pos,
+                state: VarInt(actual.0 as i32),
+            });
+        }
         if breaks {
             let current = ctx.world.block(bp);
             let allowed = self.in_reach(a.pos)
@@ -673,12 +751,15 @@ impl Player {
                 {
                     also.push((other, o, blocks::remains(o)));
                 }
+                let survival = self.game_mode == GameMode::Survival;
                 out.player_blocks.push(PlayerBlock {
                     entity_id: self.entity_id,
                     pos: bp,
                     old,
                     new: blocks::remains(old),
                     also,
+                    drops: survival
+                        .then(|| self.inventory[self.hand_slot(0)].map(|(item, _)| item)),
                 });
             } else if let Some(actual) = current {
                 self.send(&p::BlockUpdate {
@@ -750,6 +831,40 @@ impl Player {
             }
             blocks::Interaction::Pass => false,
         }
+    }
+
+    /// Fraction of a block broken per tick, as in vanilla: tool speed / hardness / 30 with a
+    /// correct tool, / 100 without; five times slower in the air or with the head under water.
+    fn mining_progress(&self, state: BlockState, held: Option<&str>, ctx: &TickCtx<'_>) -> f32 {
+        let physics = state.physics();
+        if physics.hardness < 0.0 {
+            return 0.0;
+        }
+        if physics.hardness == 0.0 {
+            return 1.0;
+        }
+        let block = state.block().name;
+        let tool = held
+            .and_then(vanadite_data::gameplay::item)
+            .and_then(|i| i.tool.as_ref());
+        let mut speed = tool.map_or(1.0, |t| t.speed(block));
+        let eyes = BlockPos::new(
+            self.pos.0.floor() as i32,
+            (self.pos.1 + EYE_HEIGHT).floor() as i32,
+            self.pos.2.floor() as i32,
+        );
+        if ctx
+            .world
+            .block(eyes)
+            .is_some_and(|s| s.fluid() == vanadite_data::Fluid::Water)
+        {
+            speed /= 5.0;
+        }
+        if !self.on_ground {
+            speed /= 5.0;
+        }
+        let correct = !physics.requires_tool || tool.is_some_and(|t| t.correct_for(block));
+        speed / physics.hardness / if correct { 30.0 } else { 100.0 }
     }
 
     /// The slot of the hand used by a packet's `hand` field.
@@ -836,6 +951,7 @@ impl Player {
             old,
             new,
             also: applied[1..].to_vec(),
+            drops: None,
         });
         if self.game_mode == GameMode::Survival {
             self.take_from_slot(slot, 1);
@@ -1055,4 +1171,3 @@ mod tests {
         assert_eq!(map[stick as usize], None);
     }
 }
-
