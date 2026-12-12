@@ -158,9 +158,21 @@ impl Decode for Position {
     }
 }
 
-/// A VarInt-length-prefixed array of longs representing a bit set.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// A bit set. Since 26.4 it is transmitted like Java's `BitSet.toByteArray`: a VarInt byte
+/// count followed by the bits in little-endian byte order, without trailing zero bytes.
+/// Equality compares the set bits, not the length of the backing storage.
+#[derive(Debug, Clone, Default)]
 pub struct BitSet(pub Vec<u64>);
+
+impl PartialEq for BitSet {
+    fn eq(&self, other: &Self) -> bool {
+        let len = self.0.len().max(other.0.len());
+        (0..len)
+            .all(|i| self.0.get(i).copied().unwrap_or(0) == other.0.get(i).copied().unwrap_or(0))
+    }
+}
+
+impl Eq for BitSet {}
 
 impl BitSet {
     pub fn with_bits(bits: usize) -> Self {
@@ -192,18 +204,28 @@ impl BitSet {
 
 impl Encode for BitSet {
     fn encode(&self, out: &mut Vec<u8>) {
-        write_var_int(out, self.0.len() as i32);
-        for w in &self.0 {
-            w.encode(out);
+        let mut bytes: Vec<u8> = self.0.iter().flat_map(|w| w.to_le_bytes()).collect();
+        while bytes.last() == Some(&0) {
+            bytes.pop();
         }
+        write_var_int(out, bytes.len() as i32);
+        out.extend_from_slice(&bytes);
     }
 }
 
 impl Decode for BitSet {
     fn decode(r: &mut Reader<'_>) -> Result<Self> {
-        let len = r.length(r.remaining() / 8)?;
+        let len = r.length(r.remaining())?;
+        let bytes = r.take(len)?;
         Ok(BitSet(
-            (0..len).map(|_| u64::decode(r)).collect::<Result<_>>()?,
+            bytes
+                .chunks(8)
+                .map(|c| {
+                    let mut w = [0u8; 8];
+                    w[..c.len()].copy_from_slice(c);
+                    u64::from_le_bytes(w)
+                })
+                .collect(),
         ))
     }
 }
@@ -296,6 +318,25 @@ mod tests {
         b.set(25);
         assert!(b.get(0) && b.get(25) && !b.get(1));
         assert_eq!(b.0.len(), 1);
+    }
+
+    #[test]
+    fn bitset_uses_the_java_byte_array_encoding() {
+        // Java: BitSet {0, 9, 25}.toByteArray() = [0x01, 0x02, 0x00, 0x02], VarInt length first.
+        let mut b = BitSet::with_bits(64);
+        b.set(0);
+        b.set(9);
+        b.set(25);
+        let mut out = Vec::new();
+        b.encode(&mut out);
+        assert_eq!(out, [4, 0x01, 0x02, 0x00, 0x02]);
+        let decoded = BitSet::decode(&mut Reader::new(&out)).expect("decode");
+        assert_eq!(decoded, b);
+
+        // An empty set has no bytes at all.
+        let mut out = Vec::new();
+        BitSet::with_bits(26).encode(&mut out);
+        assert_eq!(out, [0]);
     }
 
     #[test]
