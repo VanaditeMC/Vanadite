@@ -1,0 +1,27 @@
+[package]
+name = "vanadite-vwf"
+description = "Vanadite World Format (VWF, .vnd) storage engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+crc32fast = "1.5.6"
+flate2 = "1.1.11"
+parking_lot = "0.12.5"
+rayon = "1.12.0"
+thiserror = "2.0.21"
+tracing = "0.1.44"
+vanadite-data = { version = "0.1.0-dev", path = "../vanadite-data" }
+vanadite-world = { version = "0.1.0-dev", path = "../vanadite-world" }
+
+[dev-dependencies]
+rayon = "1.12.0"
+tempfile = "3.27.0"
