@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use vanadite_data::BlockState;
 
-pub use chunk::{BlockPos, Chunk, ChunkPos, Section};
+pub use chunk::{BlockEntity, BlockPos, Chunk, ChunkPos, Section};
 pub use generator::{FlatGenerator, Geometry, TerrainGenerator, WorldGenerator};
 pub use overworld::OverworldGenerator;
 pub use store::{ChunkEntry, ChunkStore};
@@ -144,6 +144,33 @@ impl World {
             None => ChunkEntry::new(self.generator.generate(pos), true),
         };
         Ok(self.chunks.insert(entry))
+    }
+
+    /// Block entity at a position, if its chunk is loaded and it has one.
+    pub fn block_entity(&self, pos: BlockPos) -> Option<BlockEntity> {
+        self.chunks
+            .get(pos.chunk())?
+            .read()
+            .block_entities
+            .get(&(pos.x, pos.y, pos.z))
+            .cloned()
+    }
+
+    /// Stores or removes a block entity; returns false if the chunk is not loaded.
+    pub fn set_block_entity(&self, pos: BlockPos, entity: Option<BlockEntity>) -> bool {
+        let Some(entry) = self.chunks.get(pos.chunk()) else {
+            return false;
+        };
+        let key = (pos.x, pos.y, pos.z);
+        if entry.read().block_entities.get(&key) == entity.as_ref() {
+            return true;
+        }
+        let mut chunk = entry.write();
+        match entity {
+            Some(e) => chunk.block_entities.insert(key, e),
+            None => chunk.block_entities.remove(&key),
+        };
+        true
     }
 
     /// Block at a position, or `None` if its chunk is not loaded.

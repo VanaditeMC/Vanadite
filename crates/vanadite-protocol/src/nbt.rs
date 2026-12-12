@@ -151,6 +151,8 @@ pub struct Text {
     text: String,
     color: Option<&'static str>,
     extra: Vec<Text>,
+    /// Translation key shown in the client's language instead of `text`.
+    translate: Option<String>,
 }
 
 impl Text {
@@ -159,6 +161,17 @@ impl Text {
             text: text.into(),
             color: None,
             extra: Vec::new(),
+            translate: None,
+        }
+    }
+
+    /// A text the client translates, e.g. `container.crafting`.
+    pub fn translated(key: impl Into<String>) -> Self {
+        Self {
+            text: String::new(),
+            color: None,
+            extra: Vec::new(),
+            translate: Some(key.into()),
         }
     }
 
@@ -167,6 +180,7 @@ impl Text {
             text: text.into(),
             color: Some(color),
             extra: Vec::new(),
+            translate: None,
         }
     }
 
@@ -176,6 +190,9 @@ impl Text {
     }
 
     pub fn to_tag(&self) -> Tag {
+        if let Some(key) = &self.translate {
+            return Tag::Compound(vec![("translate".to_owned(), Tag::String(key.clone()))]);
+        }
         if self.color.is_none() && self.extra.is_empty() {
             return Tag::String(self.text.clone());
         }

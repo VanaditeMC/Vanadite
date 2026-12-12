@@ -58,6 +58,10 @@ pub struct Outbox {
     pub open_menus: Vec<(i32, &'static str, BlockPos)>,
     /// Items thrown by players: (entity id, item, count).
     pub thrown: Vec<(i32, i32, i32)>,
+    /// Container clicks, handled on the game thread because containers can be shared.
+    pub clicks: Vec<(i32, p::ContainerClick)>,
+    /// Closed container windows: (entity id, container id).
+    pub closed_menus: Vec<(i32, i32)>,
 }
 
 /// A block a player changed this tick.
@@ -117,6 +121,15 @@ pub struct Player {
     pub health: f32,
     /// Block being mined in survival: position, start and progress per tick.
     pub digging: Option<(BlockPos, Instant, f32)>,
+    /// The item held by the mouse in an open window.
+    pub cursor: Option<(i32, i32)>,
+    /// Window state id, incremented on every change sent to the client.
+    pub state_id: i32,
+    /// The open container window, if any besides the inventory.
+    pub menu: Option<super::menu::OpenMenu>,
+    /// Slots of a drag in progress: (type, slots).
+    pub drag: Option<(u8, Vec<usize>)>,
+    menu_counter: u8,
     /// Entity ids of the other players this client currently has spawned.
     pub tracked: HashSet<i32>,
 }
@@ -206,6 +219,11 @@ impl Player {
             tracked: HashSet::new(),
             health: 20.0,
             digging: None,
+            cursor: None,
+            state_id: 0,
+            menu: None,
+            drag: None,
+            menu_counter: 0,
         }
     }
 
@@ -411,6 +429,12 @@ impl Player {
         }
     }
 
+    /// Id for a newly opened window (1 to 100, like vanilla).
+    pub fn next_menu_id(&mut self) -> u8 {
+        self.menu_counter = self.menu_counter % 100 + 1;
+        self.menu_counter
+    }
+
     pub fn is_dead(&self) -> bool {
         self.health <= 0.0
     }
@@ -556,6 +580,8 @@ impl Player {
                 }
             }
             Inbound::Loaded => {}
+            Inbound::Click(click) => out.clicks.push((self.entity_id, click)),
+            Inbound::CloseContainer(id) => out.closed_menus.push((self.entity_id, id)),
             Inbound::Closed(reason) => {
                 self.removed.get_or_insert(reason);
             }

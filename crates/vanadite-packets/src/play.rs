@@ -924,3 +924,37 @@ mod tests {
         assert_eq!(empty.item_id().ok().flatten(), None);
     }
 }
+
+/// How a container slot was clicked (`ContainerInput`).
+pub mod click {
+    pub const PICKUP: i32 = 0;
+    pub const QUICK_MOVE: i32 = 1;
+    pub const SWAP: i32 = 2;
+    pub const CLONE: i32 = 3;
+    pub const THROW: i32 = 4;
+    pub const QUICK_CRAFT: i32 = 5;
+    pub const PICKUP_ALL: i32 = 6;
+}
+
+packet!(
+/// A click in a container window. The client's predicted slot changes (hashed stacks) are
+/// kept raw: the server computes the result itself and resynchronizes the window.
+ContainerClick = sb::CONTAINER_CLICK; {
+    container_id: VarInt,
+    state_id: VarInt,
+    slot: i16,
+    button: u8,
+    mode: VarInt,
+    predicted: RemainingBytes,
+});
+packet!(ServerboundContainerClose = sb::CONTAINER_CLOSE; { container_id: VarInt });
+packet!(ContainerSetContent = cb::CONTAINER_SET_CONTENT; {
+    container_id: VarInt,
+    state_id: VarInt,
+    items: Vec<ItemStack>,
+    carried: ItemStack,
+});
+packet!(ContainerSetSlot = cb::CONTAINER_SET_SLOT; { container_id: VarInt, state_id: VarInt, slot: i16, item: ItemStack });
+packet!(ContainerSetData = cb::CONTAINER_SET_DATA; { container_id: VarInt, property: i16, value: i16 });
+packet!(OpenScreen = cb::OPEN_SCREEN; { container_id: VarInt, menu_type: VarInt, title: Nbt });
+packet!(ClientboundContainerClose = cb::CONTAINER_CLOSE; { container_id: VarInt });

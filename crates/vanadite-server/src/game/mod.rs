@@ -4,10 +4,12 @@ pub mod blocks;
 pub mod chunk_packets;
 mod command_tree;
 mod commands;
+mod crafting;
 mod entities;
 pub mod io;
 mod items;
 mod loot;
+mod menu;
 pub mod metrics;
 mod physics;
 pub mod player;
@@ -26,7 +28,7 @@ use vanadite_protocol::nbt::Text;
 use vanadite_protocol::{Position, VarInt};
 use vanadite_vwf::{LevelData, PlayerData, VwfWorld};
 use vanadite_world::region::{RegionConfig, RegionExecutor, plan_regions};
-use vanadite_world::{ChunkPos, SaveScope, World};
+use vanadite_world::{BlockPos, ChunkPos, SaveScope, World};
 
 use crate::config::GameMode;
 use crate::shared::Shared;
@@ -73,6 +75,7 @@ pub struct Game {
     players: Vec<Player>,
     next_entity_id: i32,
     items: Vec<items::ItemEntity>,
+    containers: std::collections::HashMap<BlockPos, menu::Container>,
     item_entity_type: i32,
     rng: loot::Rng,
     storage: StorageThread,
@@ -142,6 +145,7 @@ impl Game {
             players: Vec::new(),
             next_entity_id: 1,
             items: Vec::new(),
+            containers: std::collections::HashMap::new(),
             item_entity_type: vanadite_data::static_registry_id(
                 "minecraft:entity_type",
                 "minecraft:item",
@@ -205,6 +209,7 @@ impl Game {
         self.plugins_tick();
         self.tick_regions(now);
         self.tick_items();
+        self.tick_furnaces();
         self.remove_disconnected();
 
         if now.duration_since(self.last_autosave)
@@ -294,6 +299,15 @@ impl Game {
                 self.throw_item(i, item, count);
             }
         }
+        for (entity_id, kind, pos) in out.open_menus {
+            self.open_menu(entity_id, kind, pos);
+        }
+        for (entity_id, click) in &out.clicks {
+            self.container_click(*entity_id, click);
+        }
+        for (entity_id, id) in out.closed_menus {
+            self.menu_closed(entity_id, id);
+        }
         for (entity_id, message) in out.chat {
             self.chat(entity_id, message);
         }
@@ -334,7 +348,10 @@ impl Game {
         while let Ok((pos, result)) = self.chunk_rx.try_recv() {
             self.in_flight.remove(&pos);
             match result {
-                Ok(()) => any = true,
+                Ok(()) => {
+                    any = true;
+                    self.resume_furnaces(pos);
+                }
                 Err(e) => {
                     tracing::error!(
                         ?pos,

@@ -46,6 +46,10 @@ pub enum Inbound {
     UseItem(i32),
     /// F3+F4 game mode switcher; carries the game mode id.
     ChangeGameMode(i32),
+    /// A click in a container window.
+    Click(p::ContainerClick),
+    /// The player closed a container window.
+    CloseContainer(i32),
     Loaded,
     /// The connection ended; carries a reason for the log.
     Closed(String),
@@ -128,6 +132,12 @@ pub fn decode_play(payload: &[u8]) -> Result<Option<Inbound>, ProtocolError> {
         sb::USE_ITEM => Inbound::UseItem(p::UseItem::from_body(body)?.hand.0),
         sb::CHANGE_GAME_MODE => Inbound::ChangeGameMode(p::ChangeGameMode::from_body(body)?.mode.0),
         sb::PLAYER_LOADED => Inbound::Loaded,
+        sb::CONTAINER_CLICK => Inbound::Click(p::ContainerClick::from_body(body)?),
+        sb::CONTAINER_CLOSE => Inbound::CloseContainer(
+            p::ServerboundContainerClose::from_body(body)?
+                .container_id
+                .0,
+        ),
         _ => return Ok(None),
     }))
 }

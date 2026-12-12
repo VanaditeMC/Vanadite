@@ -112,3 +112,212 @@ fn mining_takes_time_and_drops_items_that_can_be_picked_up() -> anyhow::Result<(
     server.wait()?;
     result
 }
+
+#[test]
+fn inventory_crafting_and_crafting_tables() -> anyhow::Result<()> {
+    use p::click;
+    let dir = tempfile::tempdir()?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let server = vanadite_server::start(survival_config(), dir.path())?;
+    let addr = server.local_addr().to_string();
+    let result = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let mut alice = TestClient::join(&addr, "Alice").await?;
+            alice.wait_for_spawn(2).await?;
+            let log = item_id("minecraft:oak_log");
+            let planks = item_id("minecraft:oak_planks");
+            assert!(server.commands().send("give Alice minecraft:oak_log 3"));
+            alice
+                .process_until(|c, _| c.inventory.values().any(|&(i, n)| i == log && n == 3))
+                .await?;
+
+            // Pick up the logs (hotbar slot 0 is window slot 36) and put one into the grid.
+            alice.click(0, 36, 0, click::PICKUP).await?;
+            assert_eq!(alice.window.as_ref().map(|w| w.2), Some((log, 3)));
+            alice.click(0, 1, 1, click::PICKUP).await?;
+            assert_eq!(alice.slot(1), (log, 1));
+            assert_eq!(alice.slot(0), (planks, 4), "crafting result shown");
+            // Put the rest back, then shift-click the result into the inventory.
+            alice.click(0, 36, 0, click::PICKUP).await?;
+            alice.click(0, 0, 0, click::QUICK_MOVE).await?;
+            assert_eq!(alice.slot(1), (0, 0), "log used up");
+            assert_eq!(alice.slot(0), (0, 0));
+            let planks_total: i32 = (9..45)
+                .filter(|&s| alice.slot(s).0 == planks)
+                .map(|s| alice.slot(s).1)
+                .sum();
+            assert_eq!(planks_total, 4);
+
+            // Four planks make a crafting table; place it and open it.
+            let planks_slot = (9..45)
+                .find(|&s| alice.slot(s).0 == planks)
+                .expect("planks") as i16;
+            alice.click(0, planks_slot, 0, click::PICKUP).await?;
+            for grid in 1..=4 {
+                alice.click(0, grid, 1, click::PICKUP).await?;
+            }
+            let table = item_id("minecraft:crafting_table");
+            assert_eq!(alice.slot(0), (table, 1));
+            alice.click(0, 0, 0, click::PICKUP).await?;
+            alice.click(0, 37, 0, click::PICKUP).await?;
+            assert_eq!(alice.slot(37), (table, 1));
+            alice.send(&p::SetCarriedItem { slot: 1 }).await?;
+            alice
+                .send(&p::UseItemOn {
+                    hand: VarInt(0),
+                    pos: Position::new(2, MIN_Y + 3, 0),
+                    face: VarInt(1),
+                    cursor_x: 0.5,
+                    cursor_y: 1.0,
+                    cursor_z: 0.5,
+                    inside: false,
+                    world_border_hit: false,
+                    sequence: VarInt(1),
+                })
+                .await?;
+            let table_state = vanadite_data::default_state("minecraft:crafting_table").0 as i32;
+            alice
+                .process_until(|c, _| {
+                    c.block_updates
+                        .iter()
+                        .any(|(pos, s)| *pos == Position::new(2, MIN_Y + 4, 0) && *s == table_state)
+                })
+                .await?;
+            alice
+                .send(&p::UseItemOn {
+                    hand: VarInt(0),
+                    pos: Position::new(2, MIN_Y + 4, 0),
+                    face: VarInt(1),
+                    cursor_x: 0.5,
+                    cursor_y: 1.0,
+                    cursor_z: 0.5,
+                    inside: false,
+                    world_border_hit: false,
+                    sequence: VarInt(2),
+                })
+                .await?;
+            alice.process_until(|c, _| !c.opened.is_empty()).await?;
+            let crafting = vanadite_data::static_registry_id("minecraft:menu", "minecraft:crafting")
+                .expect("menu") as i32;
+            assert_eq!(alice.opened[0].1, crafting);
+            anyhow::Ok(())
+        })
+        .await?
+    });
+    server.stop();
+    server.wait()?;
+    result
+}
+
+async fn use_on(c: &mut TestClient, pos: Position, sequence: i32) -> anyhow::Result<()> {
+    c.send(&p::UseItemOn {
+        hand: VarInt(0),
+        pos,
+        face: VarInt(1),
+        cursor_x: 0.5,
+        cursor_y: 1.0,
+        cursor_z: 0.5,
+        inside: false,
+        world_border_hit: false,
+        sequence: VarInt(sequence),
+    })
+    .await
+}
+
+#[test]
+fn chests_keep_items_across_restarts_and_furnaces_smelt() -> anyhow::Result<()> {
+    use p::click;
+    let dir = tempfile::tempdir()?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let chest_pos = Position::new(2, MIN_Y + 4, 0);
+    let furnace_pos = Position::new(-2, MIN_Y + 4, 0);
+    let ingot = item_id("minecraft:iron_ingot");
+    let diamond = item_id("minecraft:diamond");
+
+    let server = vanadite_server::start(survival_config(), dir.path())?;
+    let addr = server.local_addr().to_string();
+    let first = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let mut alice = TestClient::join(&addr, "Alice").await?;
+            alice.wait_for_spawn(2).await?;
+            for give in [
+                "give Alice minecraft:chest 1",
+                "give Alice minecraft:furnace 1",
+                "give Alice minecraft:diamond 5",
+                "give Alice minecraft:raw_iron 2",
+                "give Alice minecraft:coal 1",
+            ] {
+                assert!(server.commands().send(give));
+            }
+            alice.process_until(|c, _| c.inventory.len() == 5).await?;
+
+            // Place and fill the chest (hotbar slot 0 holds it).
+            alice.send(&p::SetCarriedItem { slot: 0 }).await?;
+            use_on(&mut alice, Position::new(2, MIN_Y + 3, 0), 1).await?;
+            alice.process_until(|c, _| c.acked_sequence >= 1).await?;
+            use_on(&mut alice, chest_pos, 2).await?;
+            alice.process_until(|c, _| !c.opened.is_empty()).await?;
+            let id = alice.opened[0].0;
+            alice
+                .process_until(|c, _| c.window.as_ref().is_some_and(|w| w.0 == id))
+                .await?;
+            // Chest slots 0..27, then the inventory; the diamonds are in hotbar slot 2.
+            alice.click(id, 27 + 27 + 2, 0, click::QUICK_MOVE).await?;
+            assert_eq!(alice.slot(0), (diamond, 5));
+
+            // Furnace: raw iron (hotbar 3) and coal (hotbar 4) by shift-click.
+            alice.send(&p::SetCarriedItem { slot: 1 }).await?;
+            use_on(&mut alice, Position::new(-2, MIN_Y + 3, 0), 3).await?;
+            alice.process_until(|c, _| c.acked_sequence >= 3).await?;
+            use_on(&mut alice, furnace_pos, 4).await?;
+            alice.process_until(|c, _| c.opened.len() == 2).await?;
+            let id = alice.opened[1].0;
+            alice
+                .process_until(|c, _| c.window.as_ref().is_some_and(|w| w.0 == id))
+                .await?;
+            alice.click(id, 3 + 27 + 3, 0, click::QUICK_MOVE).await?;
+            alice.click(id, 3 + 27 + 4, 0, click::QUICK_MOVE).await?;
+            assert_eq!(alice.slot(0).1, 2, "raw iron in the input");
+            assert_eq!(alice.slot(1).1, 1, "coal in the fuel slot");
+            // 200 ticks per item.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+            while alice.slot(2) != (ingot, 2) && tokio::time::Instant::now() < deadline {
+                alice.window = None;
+                alice.process_until(|c, _| c.window.is_some()).await?;
+            }
+            assert_eq!(alice.slot(2), (ingot, 2), "both smelted");
+            anyhow::Ok(())
+        })
+        .await?
+    });
+    server.stop();
+    server.wait()?;
+    first?;
+
+    let server = vanadite_server::start(survival_config(), dir.path())?;
+    let addr = server.local_addr().to_string();
+    let second = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let mut alice = TestClient::join(&addr, "Alice").await?;
+            alice.wait_for_spawn(2).await?;
+            use_on(&mut alice, chest_pos, 1).await?;
+            alice.process_until(|c, _| !c.opened.is_empty()).await?;
+            let id = alice.opened[0].0;
+            alice
+                .process_until(|c, _| c.window.as_ref().is_some_and(|w| w.0 == id))
+                .await?;
+            assert_eq!(alice.slot(0), (diamond, 5), "chest contents persisted");
+            anyhow::Ok(())
+        })
+        .await?
+    });
+    server.stop();
+    server.wait()?;
+    second
+}

@@ -346,10 +346,14 @@ impl Game {
 
     /// Runs neighbour updates for changed positions and broadcasts their results.
     pub(super) fn after_block_changes(&mut self, positions: &[BlockPos]) {
+        for &pos in positions {
+            self.block_entity_removed(pos);
+        }
         let updates = super::blocks::neighbor_updates(&*self.world, positions);
         for update in updates {
             self.broadcast_block(update.pos, update.new);
             if update.broken {
+                self.block_entity_removed(update.pos);
                 self.drop_block_loot(update.pos, update.old, None);
             }
         }

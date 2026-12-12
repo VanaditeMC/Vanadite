@@ -40,17 +40,19 @@ client.
 | Other players visible as entities | 🟡 | Movement, head rotation, sneaking, sprinting, arm swings, held items, armour, skin layers and elytra gliding. The packet layouts were decoded with the official codecs, and an integration test covers spawning, movement, gliding and despawning. Not yet confirmed with two real clients. |
 | Elytra | 🟡 | The server sets and clears the gliding state like the reference. Durability and fireworks are not implemented. Not yet confirmed with a real client. |
 | Breaking blocks (creative) | 🟡 | Tested with the simulated client. Reach is checked. |
-| Breaking blocks (survival) | 🟡 | Mining time is not checked. Unbreakable blocks are protected. No drops. |
-| Placing blocks | 🟡 | Only from the creative inventory. Placement uses the block's default state, so there is no orientation and no special placement rules. Placing is refused inside the player. Items whose block has a different name, such as seeds and redstone, cannot be placed. |
+| Breaking blocks (survival) | 🟡 | Mining time follows the vanilla formula: hardness, correct tool, tool speed, and the slowdowns in the air and under water. Blocks drop items from their loot tables, with tool conditions, random chances and count functions. An integration test covers mining time, drops, picking items up and throwing them. Enchantments, Haste, Mining Fatigue and tool durability are not taken into account yet. |
+| Placing blocks | 🟡 | Works in survival and creative. Supported: orientation and axes, slab and stair halves, both parts of doors and beds, double chests, wall variants and waterlogging. Plants and attached blocks need support. Fences, panes, walls and stairs update their shape. Seeds, buckets and redstone place their blocks. Unit tests cover the placement rules. Not every special block has its own rule yet. |
 | Chat | 🟡 | Plain broadcast. Messages are not signed. |
 | Tab list | 🟡 | Add, remove, game mode and latency. |
 | Game modes | 🟡 | `/gamemode` and the F3+F4 switcher, both permission-checked. Survival lacks health, hunger and damage. |
 | Commands and tab completion | 🟡 | See [docs/commands.md](docs/commands.md). The command tree was decoded with the official codec, and an integration test covers `/op`, `/tp`, `/give`, F3+F4 and bans. Selector arguments, `^` coordinates, item components and most vanilla commands are missing. |
 | Operators, permissions, bans, whitelist | 🟡 | Stored as TOML. Unit and integration tests. No plugin API for permissions yet. |
-| Inventory | 🟡 | The inventory is saved and restored, and `/give` and `/clear` work. Survival pickup, dropping and crafting are not implemented. |
-| Crafting, item use | ⚪ | |
-| Mobs, other entities, block entities | ⚪ | Players are the only entities. |
-| Redstone, fluids, block updates | ⚪ | Blocks do not react to neighbours. |
+| Inventory | 🟡 | Saved and restored; `/give` and `/clear` work. Items can be picked up and dropped. Window clicks follow vanilla behaviour: left and right click, shift-click, number keys and offhand, dragging, double-click to collect, throwing, and middle-click in creative. Armour slots take only matching items. Item components (durability, enchantments, names) are not kept. |
+| Crafting | 🟡 | Works in the 2×2 grid and on the crafting table, with all shaped, shapeless and transmute recipes from the generated data. Mirrored shapes and leftover items such as empty buckets are handled. An integration test crafts planks and a crafting table, then opens the table. The recipe book and special recipes (dyed armour, banners, fireworks) are missing. |
+| Chests, barrels, furnaces | 🟡 | Single and double chests, trapped chests, barrels and shulker boxes open as shared containers. Furnaces, blast furnaces and smokers smelt with vanilla fuel and cooking times, and light up while burning. Contents are saved in the world and dropped when the block is broken. An integration test covers a chest keeping its items across a restart and a furnace smelting two items. Ender chests do not open yet. Broken shulker boxes drop their contents instead of keeping them. Furnaces give no experience. |
+| Item use (eating, tools) | ⚪ | |
+| Mobs, other entities | 🟡 | Dropped items are entities with gravity; they merge and can be picked up. There are no mobs yet. |
+| Redstone, fluids, block updates | 🟡 | A block that loses its support breaks and drops its loot. Doors, trapdoors, fence gates and levers can be used. No redstone power or flowing fluids yet. |
 | Day/night cycle | 🟡 | The time advances, is saved, and is controlled with `/time`. The time packet was decoded with the official codec. The `doDaylightCycle` rule cannot be changed in game yet. |
 | Weather | ⚪ | |
 | Nether, End, other dimensions | ⚪ | Overworld only. |
@@ -59,7 +61,7 @@ client.
 
 | Feature | Status | Notes |
 | --- | --- | --- |
-| Vanadite World Format (VWF) chunk storage | 🟢 | Tests cover crash recovery (torn table writes, unpublished data), checksum detection, compaction and a round trip of all block states. |
+| Vanadite World Format (VWF) chunk storage | 🟢 | Tests cover crash recovery (torn table writes, unpublished data), checksum detection, compaction, and a round trip of all block states and of block entities. Chunk payload version 2 adds block entities; version 1 chunks are still read. |
 | Level and player data (VWF) | 🟡 | Stores the seed, spawn point, game time, time of day, and each player's position, rotation, game mode, selected slot and inventory. |
 | World generation | 🟡 | Vanadite's own deterministic generator (`normal`, the default for new worlds): 27 vanilla biomes chosen from climate noise, oceans, rivers, mountains, caves with lava at the bottom, ores and stone variants, five tree types, plants, snow and ice. It is not vanilla terrain for a seed, and there are no structures, aquifers, lakes or the remaining biomes. Tests cover determinism, trees crossing chunk borders, dry spawn points and that oceans, trees, caves and ores occur. Worlds created with the older `terrain` generator keep it. |
 | Vanilla-identical world generation | ⚪ | |

@@ -96,11 +96,11 @@ replace damaged chunks with newly generated ones.
 | 4 | Uncompressed payload length (u32), at most 64 MiB |
 | … | Payload, compressed as indicated |
 
-### Chunk payload (version 1)
+### Chunk payload (version 2)
 
 | Size | Field |
 | --- | --- |
-| 2 | Chunk payload version, `1` |
+| 2 | Chunk payload version, `2` (`1` is read as version 2 without block entities) |
 | 4 | Minecraft data version of the writer (informational) |
 | 4 | Chunk x (i32) |
 | 4 | Chunk z (i32) |
@@ -109,6 +109,7 @@ replace damaged chunks with newly generated ones.
 | … | Block-state name table |
 | … | Biome name table |
 | … | Sections |
+| … | Block entities (version 2) |
 
 A **name table** is a u32 count followed by that many strings. Each string is a u16 byte
 length and UTF-8 bytes.
@@ -132,6 +133,20 @@ A **container** has these fields:
 
 Packed indices are stored ⌊64/b⌋ per u64, starting at the least significant bit. An index
 never spans two u64 values.
+
+The **block entities** are a u32 count followed by that many entries:
+
+| Size | Field |
+| --- | --- |
+| 12 | Block position x, y, z (3 × i32, absolute) |
+| … | Type (string), e.g. `minecraft:chest` |
+| 2 | Number of item stacks (u16) |
+| … | Per stack: slot (u8), item name (string), count (u8) |
+| 1 | Number of integers (u8) |
+| 4 × n | Type-specific integers (i32); for furnaces: remaining burn time, burn time of the
+  current fuel, cooking progress and total cooking time, in ticks |
+
+Item components (durability, enchantments, names) are not stored yet.
 
 Names unknown to the reading version (for example blocks removed in a newer version) are
 reported and replaced by `minecraft:air` or `minecraft:plains`. Converters must list such

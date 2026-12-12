@@ -11,7 +11,7 @@ use vanadite_world::palette::{ContainerKind, PalettedContainer};
 use vanadite_world::{Chunk, ChunkPos, Section};
 
 /// Chunk payload layout version.
-pub const CHUNK_VERSION: u16 = 1;
+pub const CHUNK_VERSION: u16 = 2;
 const COMPRESSION_NONE: u8 = 0;
 const COMPRESSION_ZLIB: u8 = 1;
 const MAX_UNCOMPRESSED: u32 = 64 << 20;
@@ -138,6 +138,27 @@ pub fn encode_chunk(chunk: &Chunk, level: Option<u32>) -> Vec<u8> {
         }
     }
     payload.extend_from_slice(&sections);
+    payload.extend_from_slice(&(chunk.block_entities.len() as u32).to_le_bytes());
+    let put_str = |out: &mut Vec<u8>, s: &str| {
+        out.extend_from_slice(&(s.len() as u16).to_le_bytes());
+        out.extend_from_slice(s.as_bytes());
+    };
+    for (&(x, y, z), e) in &chunk.block_entities {
+        for v in [x, y, z] {
+            payload.extend_from_slice(&v.to_le_bytes());
+        }
+        put_str(&mut payload, &e.kind);
+        payload.extend_from_slice(&(e.items.len() as u16).to_le_bytes());
+        for (slot, name, count) in &e.items {
+            payload.push(*slot);
+            put_str(&mut payload, name);
+            payload.push(*count);
+        }
+        payload.push(e.ints.len().min(255) as u8);
+        for v in e.ints.iter().take(255) {
+            payload.extend_from_slice(&v.to_le_bytes());
+        }
+    }
 
     let mut blob = Vec::with_capacity(payload.len() / 4 + 8);
     match level {
@@ -262,7 +283,7 @@ pub fn decode_chunk(blob: &[u8], expected: ChunkPos) -> Result<(Chunk, DecodeRep
     }
     let mut c = Cursor(&payload);
     let version = c.u16()?;
-    if version != CHUNK_VERSION {
+    if version != 1 && version != CHUNK_VERSION {
         return Err(DecodeError::Version(version));
     }
     let _data_version = c.u32()?;
@@ -315,6 +336,34 @@ pub fn decode_chunk(blob: &[u8], expected: ChunkPos) -> Result<(Chunk, DecodeRep
         let biomes = read_container(&mut c, ContainerKind::Biomes, &biome_ids)?;
         sections.push(Section::from_containers(blocks, biomes));
     }
+    let mut block_entities = std::collections::BTreeMap::new();
+    if version >= 2 {
+        let string = |c: &mut Cursor<'_>| -> Result<String, DecodeError> {
+            let len = c.u16()? as usize;
+            std::str::from_utf8(c.take(len)?)
+                .map(str::to_string)
+                .map_err(|_| DecodeError::Invalid("utf-8 name"))
+        };
+        let count = c.u32()?;
+        if count > 1 << 20 {
+            return Err(DecodeError::Invalid("block entity count"));
+        }
+        for _ in 0..count {
+            let key = (c.i32()?, c.i32()?, c.i32()?);
+            let kind = string(&mut c)?;
+            let n = c.u16()?;
+            let mut items = Vec::with_capacity(n as usize);
+            for _ in 0..n {
+                let slot = c.u8()?;
+                let name = string(&mut c)?;
+                items.push((slot, name, c.u8()?));
+            }
+            let ints = (0..c.u8()?)
+                .map(|_| c.i32())
+                .collect::<Result<Vec<_>, _>>()?;
+            block_entities.insert(key, vanadite_world::BlockEntity { kind, items, ints });
+        }
+    }
     if !c.0.is_empty() {
         return Err(DecodeError::Invalid("trailing bytes"));
     }
@@ -323,6 +372,7 @@ pub fn decode_chunk(blob: &[u8], expected: ChunkPos) -> Result<(Chunk, DecodeRep
             pos,
             min_y,
             sections,
+            block_entities,
         },
         report,
     ))
@@ -353,6 +403,17 @@ mod tests {
                     BlockState(i * 37 + 1),
                 );
             }
+            chunk.block_entities.insert(
+                (x * 16 + 1, 70, z * 16 + 2),
+                vanadite_world::BlockEntity {
+                    kind: "minecraft:furnace".into(),
+                    items: vec![
+                        (0, "minecraft:raw_iron".into(), 5),
+                        (2, "minecraft:iron_ingot".into(), 64),
+                    ],
+                    ints: vec![1600, 1600, 12, 200],
+                },
+            );
             for level in [None, Some(6)] {
                 let blob = encode_chunk(&chunk, level);
                 let (back, report) = decode_chunk(&blob, chunk.pos).expect("decodes");

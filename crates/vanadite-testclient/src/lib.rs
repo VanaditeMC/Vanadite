@@ -27,6 +27,9 @@ pub struct Raw {
     pub body: Vec<u8>,
 }
 
+/// A container window as last sent: (container id, slots as (item, count), carried item).
+pub type Window = (i32, Vec<(i32, i32)>, (i32, i32));
+
 /// One simulated connection.
 #[derive(Debug)]
 pub struct TestClient {
@@ -59,6 +62,10 @@ pub struct TestClient {
     pub game_mode: Option<u8>,
     /// Highest block change sequence the server acknowledged.
     pub acked_sequence: i32,
+    /// Last full window content: (container id, slots as (item, count), carried item).
+    pub window: Option<Window>,
+    /// Windows the server opened: (container id, menu type).
+    pub opened: Vec<(i32, i32)>,
 }
 
 impl TestClient {
@@ -86,6 +93,8 @@ impl TestClient {
             command_trees: 0,
             reconfigurations: 0,
             acked_sequence: 0,
+            window: None,
+            opened: Vec::new(),
             inventory: HashMap::new(),
             game_mode: None,
         })
@@ -346,6 +355,18 @@ impl TestClient {
                 }
             }
             cb::COMMANDS => self.command_trees += 1,
+            cb::CONTAINER_SET_CONTENT => {
+                let c = p::ContainerSetContent::from_body(&r.body)?;
+                self.window = Some((
+                    c.container_id.0,
+                    c.items.iter().map(|s| (s.item, s.count)).collect(),
+                    (c.carried.item, c.carried.count),
+                ));
+            }
+            cb::OPEN_SCREEN => {
+                let o = p::OpenScreen::from_body(&r.body)?;
+                self.opened.push((o.container_id.0, o.menu_type.0));
+            }
             cb::BLOCK_CHANGED_ACK => {
                 let ack = p::BlockChangedAck::from_body(&r.body)?;
                 self.acked_sequence = self.acked_sequence.max(ack.sequence.0);
@@ -519,4 +540,38 @@ fn read_container(
         }
     }
     Ok(out)
+}
+
+impl TestClient {
+    /// Clicks a slot of a container window (vanilla `ContainerInput` mode and button).
+    pub async fn click(
+        &mut self,
+        container: i32,
+        slot: i16,
+        button: u8,
+        mode: i32,
+    ) -> anyhow::Result<()> {
+        self.send(&p::ContainerClick {
+            container_id: VarInt(container),
+            state_id: VarInt(0),
+            slot,
+            button,
+            mode: VarInt(mode),
+            // No predicted changes, empty carried stack.
+            predicted: vanadite_protocol::types::RemainingBytes(vec![0, 0]),
+        })
+        .await?;
+        // Every click is answered with the full window.
+        self.window = None;
+        self.process_until(|c, _| c.window.is_some()).await?;
+        Ok(())
+    }
+
+    /// Slot content of the last window update (0 count means empty).
+    pub fn slot(&self, slot: usize) -> (i32, i32) {
+        self.window
+            .as_ref()
+            .and_then(|(_, items, _)| items.get(slot).copied())
+            .unwrap_or((0, 0))
+    }
 }

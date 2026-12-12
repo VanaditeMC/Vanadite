@@ -147,12 +147,26 @@ impl Section {
     }
 }
 
+/// Extra data of a block, such as a chest's items, stored with names so it stays valid across
+/// game versions.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BlockEntity {
+    /// Block entity type, e.g. `minecraft:chest`.
+    pub kind: String,
+    /// Items: (slot, item name, count).
+    pub items: Vec<(u8, String, u8)>,
+    /// Type-specific numbers (furnace burn and cooking times).
+    pub ints: Vec<i32>,
+}
+
 /// A full chunk column.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chunk {
     pub pos: ChunkPos,
     pub min_y: i32,
     pub sections: Vec<Section>,
+    /// Block entities by absolute block position (x, y, z).
+    pub block_entities: std::collections::BTreeMap<(i32, i32, i32), BlockEntity>,
 }
 
 impl Chunk {
@@ -164,6 +178,7 @@ impl Chunk {
             sections: (0..n)
                 .map(|_| Section::filled(BlockState::AIR, biome))
                 .collect(),
+            block_entities: std::collections::BTreeMap::new(),
         }
     }
 
