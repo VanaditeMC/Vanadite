@@ -1,0 +1,39 @@
+[package]
+name = "vanadite-server"
+description = "The Vanadite server: networking, login, configuration and play state"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+base64 = "0.23.1"
+md-5 = "0.11.0"
+parking_lot = "0.12.5"
+rand_core = { version = "0.6", features = ["getrandom"] }
+rayon = "1.12.0"
+rsa = "0.9.10"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha1 = "0.11.0"
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros", "signal"] }
+toml = "1.2.3"
+tracing = "0.1.44"
+ureq = { version = "3.6.0", default-features = false, features = ["rustls"] }
+vanadite-data = { version = "0.1.0-dev", path = "../vanadite-data" }
+vanadite-packets = { version = "0.1.0-dev", path = "../vanadite-packets" }
+vanadite-protocol = { version = "0.1.0-dev", path = "../vanadite-protocol" }
+vanadite-vwf = { version = "0.1.0-dev", path = "../vanadite-vwf" }
+vanadite-world = { version = "0.1.0-dev", path = "../vanadite-world" }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+vanadite-testclient = { path = "../vanadite-testclient" }

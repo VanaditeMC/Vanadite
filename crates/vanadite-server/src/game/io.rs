@@ -1,0 +1,231 @@
+//! Channels between connection tasks and the game thread.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use tokio::sync::mpsc;
+use vanadite_packets::configuration::ClientInformationData;
+use vanadite_packets::play as p;
+use vanadite_packets::{GameProfile, Packet, ids};
+use vanadite_protocol::nbt::Text;
+use vanadite_protocol::{ProtocolError, Reader};
+
+/// Outbound bytes a client may have queued before it is disconnected as too slow.
+pub const MAX_QUEUED_BYTES: usize = 64 << 20;
+
+/// A decoded packet from a playing client.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Inbound {
+    AcceptTeleport(i32),
+    Move {
+        pos: Option<(f64, f64, f64)>,
+        rot: Option<(f32, f32)>,
+        on_ground: bool,
+    },
+    Action(p::PlayerAction),
+    UseItemOn(p::UseItemOn),
+    CarriedItem(i16),
+    CreativeSlot {
+        slot: i16,
+        item: Option<(i32, i32)>,
+    },
+    ChunkBatchReceived(f32),
+    KeepAlive(i64),
+    Chat(String),
+    Command(String),
+    ClientInformation(ClientInformationData),
+    Loaded,
+    /// The connection ended; carries a reason for the log.
+    Closed(String),
+}
+
+/// Decodes the play packets Vanadite acts on; other packets are ignored (`Ok(None)`).
+pub fn decode_play(payload: &[u8]) -> Result<Option<Inbound>, ProtocolError> {
+    use ids::play::serverbound as sb;
+    let mut r = Reader::new(payload);
+    let id = r.var_int()?;
+    let body = r.take_rest();
+    let flags_on_ground = |f: u8| f & p::move_flags::ON_GROUND != 0;
+    Ok(Some(match id {
+        sb::ACCEPT_TELEPORTATION => {
+            Inbound::AcceptTeleport(p::AcceptTeleportation::from_body(body)?.teleport_id.0)
+        }
+        sb::MOVE_PLAYER_POS => {
+            let m = p::MovePlayerPos::from_body(body)?;
+            Inbound::Move {
+                pos: Some((m.x, m.y, m.z)),
+                rot: None,
+                on_ground: flags_on_ground(m.flags),
+            }
+        }
+        sb::MOVE_PLAYER_POS_ROT => {
+            let m = p::MovePlayerPosRot::from_body(body)?;
+            Inbound::Move {
+                pos: Some((m.x, m.y, m.z)),
+                rot: Some((m.yaw, m.pitch)),
+                on_ground: flags_on_ground(m.flags),
+            }
+        }
+        sb::MOVE_PLAYER_ROT => {
+            let m = p::MovePlayerRot::from_body(body)?;
+            Inbound::Move {
+                pos: None,
+                rot: Some((m.yaw, m.pitch)),
+                on_ground: flags_on_ground(m.flags),
+            }
+        }
+        sb::MOVE_PLAYER_STATUS_ONLY => {
+            let m = p::MovePlayerStatusOnly::from_body(body)?;
+            Inbound::Move {
+                pos: None,
+                rot: None,
+                on_ground: flags_on_ground(m.flags),
+            }
+        }
+        sb::PLAYER_ACTION => Inbound::Action(p::PlayerAction::from_body(body)?),
+        sb::USE_ITEM_ON => Inbound::UseItemOn(p::UseItemOn::from_body(body)?),
+        sb::SET_CARRIED_ITEM => Inbound::CarriedItem(p::SetCarriedItem::from_body(body)?.slot),
+        sb::SET_CREATIVE_MODE_SLOT => {
+            let s = p::SetCreativeModeSlot::from_body(body)?;
+            Inbound::CreativeSlot {
+                slot: s.slot,
+                item: s.item_id()?,
+            }
+        }
+        sb::CHUNK_BATCH_RECEIVED => {
+            Inbound::ChunkBatchReceived(p::ChunkBatchReceived::from_body(body)?.chunks_per_tick)
+        }
+        sb::KEEP_ALIVE => Inbound::KeepAlive(p::ServerboundKeepAlive::from_body(body)?.id),
+        sb::CHAT => {
+            let mut r = Reader::new(body);
+            Inbound::Chat(r.string(256)?)
+        }
+        sb::CHAT_COMMAND => {
+            let mut r = Reader::new(body);
+            Inbound::Command(r.string(32767)?)
+        }
+        sb::CLIENT_INFORMATION => {
+            Inbound::ClientInformation(p::PlayClientInformation::from_body(body)?.info)
+        }
+        sb::PLAYER_LOADED => Inbound::Loaded,
+        _ => return Ok(None),
+    }))
+}
+
+/// Something to send to a client.
+#[derive(Debug)]
+pub enum Outbound {
+    /// A packet payload (id + body).
+    Payload(Vec<u8>),
+    /// Send a disconnect packet and close the connection.
+    Disconnect(Text),
+}
+
+/// Sending side for one player, with a bound on queued bytes.
+#[derive(Debug, Clone)]
+pub struct PlayerSink {
+    tx: mpsc::UnboundedSender<Outbound>,
+    queued: Arc<AtomicUsize>,
+}
+
+impl PlayerSink {
+    pub fn new() -> (Self, mpsc::UnboundedReceiver<Outbound>, Arc<AtomicUsize>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let queued = Arc::new(AtomicUsize::new(0));
+        (
+            Self {
+                tx,
+                queued: queued.clone(),
+            },
+            rx,
+            queued,
+        )
+    }
+
+    /// Queues a payload; returns false if the client is gone or too far behind.
+    pub fn send_payload(&self, payload: Vec<u8>) -> bool {
+        let len = payload.len();
+        if self.queued.fetch_add(len, Ordering::AcqRel) + len > MAX_QUEUED_BYTES {
+            return false;
+        }
+        self.tx.send(Outbound::Payload(payload)).is_ok()
+    }
+
+    pub fn send<P: Packet>(&self, packet: &P) -> bool {
+        self.send_payload(packet.to_payload())
+    }
+
+    pub fn disconnect(&self, reason: Text) {
+        let _ = self.tx.send(Outbound::Disconnect(reason));
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+}
+
+/// A player that finished configuration and is handed to the game.
+#[derive(Debug)]
+pub struct NewPlayer {
+    pub profile: GameProfile,
+    pub info: Option<ClientInformationData>,
+    pub sink: PlayerSink,
+    pub inbound: mpsc::Receiver<Inbound>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vanadite_protocol::VarInt;
+
+    #[test]
+    fn decodes_movement_and_ignores_unknown() {
+        let m = p::MovePlayerPosRot {
+            x: 1.0,
+            y: 2.0,
+            z: 3.0,
+            yaw: 4.0,
+            pitch: 5.0,
+            flags: 1,
+        };
+        assert_eq!(
+            decode_play(&m.to_payload()).expect("ok"),
+            Some(Inbound::Move {
+                pos: Some((1.0, 2.0, 3.0)),
+                rot: Some((4.0, 5.0)),
+                on_ground: true
+            })
+        );
+        let mut unknown = Vec::new();
+        vanadite_protocol::codec::write_var_int(&mut unknown, 0x7f);
+        assert_eq!(decode_play(&unknown).expect("ok"), None);
+        let t = p::AcceptTeleportation {
+            teleport_id: VarInt(3),
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            yaw: 0.0,
+            pitch: 0.0,
+        };
+        assert_eq!(
+            decode_play(&t.to_payload()).expect("ok"),
+            Some(Inbound::AcceptTeleport(3))
+        );
+    }
+
+    #[test]
+    fn malformed_packets_are_errors() {
+        let mut bad = Vec::new();
+        vanadite_protocol::codec::write_var_int(&mut bad, ids::play::serverbound::MOVE_PLAYER_POS);
+        bad.extend_from_slice(&[1, 2, 3]);
+        assert!(decode_play(&bad).is_err());
+    }
+
+    #[test]
+    fn sink_bounds_queued_bytes() {
+        let (sink, _rx, queued) = PlayerSink::new();
+        assert!(sink.send_payload(vec![0; 1024]));
+        assert_eq!(queued.load(Ordering::Acquire), 1024);
+        assert!(!sink.send_payload(vec![0; MAX_QUEUED_BYTES]));
+    }
+}

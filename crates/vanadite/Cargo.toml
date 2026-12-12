@@ -1,0 +1,20 @@
+[package]
+name = "vanadite"
+description = "Vanadite — high-performance Minecraft server software"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "signal"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
+vanadite-server = { version = "0.1.0-dev", path = "../vanadite-server" }

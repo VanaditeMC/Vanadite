@@ -1,0 +1,21 @@
+[package]
+name = "vanadite-testclient"
+description = "Simulated Minecraft client used for protocol, integration and load tests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+serde_json = "1.0.157"
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "net", "io-util", "time", "macros"] }
+vanadite-data = { version = "0.1.0-dev", path = "../vanadite-data" }
+vanadite-packets = { version = "0.1.0-dev", path = "../vanadite-packets" }
+vanadite-protocol = { version = "0.1.0-dev", path = "../vanadite-protocol" }

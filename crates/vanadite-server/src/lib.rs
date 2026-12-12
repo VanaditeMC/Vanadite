@@ -1,0 +1,296 @@
+//! The Vanadite server: networking, login, configuration phase and the game loop.
+
+pub mod auth;
+pub mod config;
+pub mod crash;
+pub mod game;
+pub mod net;
+pub mod session;
+pub mod shared;
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, bail};
+use vanadite_vwf::{LevelData, VwfWorld};
+use vanadite_world::region::RegionExecutor;
+use vanadite_world::{
+    ChunkPos, FlatGenerator, Geometry, SaveScope, TerrainGenerator, World, WorldGenerator,
+};
+
+use crate::config::{Config, GeneratorKind};
+use crate::game::{Game, GameSetup, OVERWORLD};
+use crate::shared::Shared;
+
+/// Chunks around spawn generated before the server accepts players.
+const SPAWN_PREGEN_RADIUS: i32 = 4;
+
+/// A started server.
+pub struct RunningServer {
+    addr: SocketAddr,
+    shared: Arc<Shared>,
+    commands: mpsc::Sender<String>,
+    game: Option<JoinHandle<()>>,
+    world: Arc<World>,
+    runtime: Option<tokio::runtime::Runtime>,
+}
+
+impl std::fmt::Debug for RunningServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunningServer")
+            .field("addr", &self.addr)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Handle for sending console commands (also usable from other threads).
+#[derive(Debug, Clone)]
+pub struct CommandSender(mpsc::Sender<String>);
+
+impl CommandSender {
+    pub fn send(&self, command: impl Into<String>) -> bool {
+        self.0.send(command.into()).is_ok()
+    }
+}
+
+impl RunningServer {
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn commands(&self) -> CommandSender {
+        CommandSender(self.commands.clone())
+    }
+
+    pub fn runtime(&self) -> Option<&tokio::runtime::Runtime> {
+        self.runtime.as_ref()
+    }
+
+    /// Requests a clean shutdown (same as the `stop` command).
+    pub fn stop(&self) {
+        self.shared.stop();
+        let _ = self.commands.send("stop".into());
+    }
+
+    /// Waits for the game thread to finish. If it crashed, saves what can be saved.
+    pub fn wait(mut self) -> anyhow::Result<()> {
+        let result = self.game.take().map(JoinHandle::join);
+        self.shared.stop();
+        if let Some(rt) = self.runtime.take() {
+            rt.shutdown_timeout(Duration::from_secs(2));
+        }
+        match result {
+            Some(Err(_)) => {
+                tracing::error!(
+                    "The game thread crashed; attempting an emergency save of loaded chunks"
+                );
+                match self.world.save(SaveScope::All, |_| true) {
+                    Ok(stats) => tracing::info!("Emergency save wrote {} chunks", stats.saved),
+                    Err(e) => tracing::error!("Emergency save failed: {e}"),
+                }
+                bail!("the server crashed; see the crash report")
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+fn threads(configured: usize) -> usize {
+    if configured == 0 {
+        std::thread::available_parallelism().map_or(1, |n| n.get())
+    } else {
+        configured
+    }
+}
+
+fn random_seed() -> i64 {
+    i64::from_le_bytes(auth::random_bytes::<8>())
+}
+
+/// Opens the world and starts networking and the game thread. `base_dir` is where the world
+/// directory, `server-icon.png` and crash reports live.
+pub fn start(config: Config, base_dir: &Path) -> anyhow::Result<RunningServer> {
+    let started = Instant::now();
+    let world_dir: PathBuf = base_dir.join(&config.world.directory);
+    let vwf = Arc::new(
+        VwfWorld::open(&world_dir)
+            .with_context(|| format!("cannot open world {}", world_dir.display()))?,
+    );
+
+    let dim = vanadite_data::dimension_type(OVERWORLD)
+        .context("overworld dimension type missing from data")?;
+    let geometry = Geometry {
+        min_y: dim.min_y,
+        height: dim.height,
+        sea_level: 63,
+        biome: vanadite_data::synchronized_registry_id(
+            "minecraft:worldgen/biome",
+            "minecraft:plains",
+        )
+        .unwrap_or(0),
+    };
+
+    let level = match vwf.load_level()? {
+        Some(level) => {
+            if level.data_version > vanadite_data::WORLD_VERSION {
+                bail!(
+                    "the world was saved by a newer Minecraft version (data version {}); this build supports {}",
+                    level.data_version,
+                    vanadite_data::WORLD_VERSION
+                );
+            }
+            if level.generator != config.world.generator.name() {
+                tracing::warn!(
+                    "world.generator is \"{}\" but the existing world uses \"{}\"; keeping \"{}\"",
+                    config.world.generator.name(),
+                    level.generator,
+                    level.generator
+                );
+            }
+            level
+        }
+        None => {
+            let seed = config.seed().unwrap_or_else(random_seed);
+            let generator = make_generator(config.world.generator.name(), seed, geometry);
+            let spawn_y = generator.spawn_height(0, 0);
+            let level = LevelData {
+                name: config.world.directory.clone(),
+                seed,
+                generator: config.world.generator.name().into(),
+                spawn: (0, spawn_y, 0),
+                game_time: 0,
+                data_version: vanadite_data::WORLD_VERSION,
+            };
+            vwf.save_level(&level)?;
+            tracing::info!("Created a new world \"{}\" with seed {seed}", level.name);
+            level
+        }
+    };
+
+    let storage = vwf.dimension_storage(OVERWORLD, Some(config.world.compression_level))?;
+    let generator = make_generator(&level.generator, level.seed, geometry);
+    let world = Arc::new(World::new(
+        OVERWORLD,
+        geometry,
+        generator,
+        Box::new(storage),
+    ));
+
+    let chunk_pool = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads(config.threads.chunk_workers))
+            .thread_name(|i| format!("vanadite-chunk-{i}"))
+            .build()?,
+    );
+    let executor = RegionExecutor::new(config.threads.region_workers)?;
+
+    let spawn_chunk = ChunkPos::from_block(level.spawn.0, level.spawn.2);
+    let r = SPAWN_PREGEN_RADIUS;
+    let spawn_area: Vec<ChunkPos> = (-r..=r)
+        .flat_map(|x| (-r..=r).map(move |z| ChunkPos::new(spawn_chunk.x + x, spawn_chunk.z + z)))
+        .collect();
+    let pregen = Instant::now();
+    world
+        .ensure_chunks(&chunk_pool, &spawn_area)
+        .context("cannot prepare the spawn area")?;
+    tracing::info!(
+        "Prepared {} spawn chunks in {} ms",
+        spawn_area.len(),
+        pregen.elapsed().as_millis()
+    );
+
+    let key = if config.server.online_mode {
+        Some(auth::ServerKey::generate()?)
+    } else {
+        tracing::warn!(
+            "online_mode is false: players are not authenticated and can join with any name. \
+             Only use this behind a trusted proxy or on a private network."
+        );
+        None
+    };
+    let icon = std::fs::read(base_dir.join("server-icon.png"))
+        .ok()
+        .filter(|b| {
+            let ok = shared::is_valid_icon(b);
+            if !ok {
+                tracing::warn!("server-icon.png must be a 64x64 PNG; using the built-in icon");
+            }
+            ok
+        });
+
+    let (join_tx, join_rx) = mpsc::channel();
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    let shared = Arc::new(Shared::new(config.clone(), key, join_tx, icon));
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(threads(config.threads.network_workers))
+        .thread_name("vanadite-net")
+        .enable_all()
+        .build()?;
+    let listener = runtime
+        .block_on(tokio::net::TcpListener::bind(config.server.bind))
+        .with_context(|| format!("cannot listen on {}", config.server.bind))?;
+    let addr = listener.local_addr()?;
+    let accept_shared = shared.clone();
+    runtime.spawn(async move {
+        loop {
+            match listener.accept().await {
+                Ok((stream, _)) => {
+                    if accept_shared.is_stopping() {
+                        break;
+                    }
+                    tokio::spawn(session::handle(stream, accept_shared.clone()));
+                }
+                Err(e) => {
+                    tracing::warn!("accept failed: {e}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
+    });
+
+    let game = Game::new(GameSetup {
+        shared: shared.clone(),
+        world: world.clone(),
+        vwf,
+        level,
+        joins: join_rx,
+        commands: cmd_rx,
+        executor,
+        chunk_pool,
+    })?;
+    let game_thread = std::thread::Builder::new()
+        .name("vanadite-tick".into())
+        .spawn(move || game.run())?;
+
+    tracing::info!(
+        "Vanadite {} for Minecraft {} listening on {addr} (started in {} ms)",
+        env!("CARGO_PKG_VERSION"),
+        vanadite_data::GAME_VERSION,
+        started.elapsed().as_millis()
+    );
+    Ok(RunningServer {
+        addr,
+        shared,
+        commands: cmd_tx,
+        game: Some(game_thread),
+        world,
+        runtime: Some(runtime),
+    })
+}
+
+fn make_generator(name: &str, seed: i64, geometry: Geometry) -> Box<dyn WorldGenerator> {
+    match name {
+        n if n == GeneratorKind::Flat.name() => Box::new(FlatGenerator::new(geometry)),
+        _ => Box::new(TerrainGenerator::new(seed, geometry)),
+    }
+}
+
+/// Targeted Minecraft version and protocol.
+pub fn version() -> (&'static str, i32) {
+    (vanadite_data::GAME_VERSION, vanadite_data::PROTOCOL_VERSION)
+}
