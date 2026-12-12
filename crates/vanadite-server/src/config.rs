@@ -30,6 +30,18 @@ pub enum ProxyMode {
     Velocity,
 }
 
+impl ProxyMode {
+    /// Parses the configuration name (`none`, `vanarelay`, `velocity`).
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "none" => Some(Self::None),
+            "vanarelay" => Some(Self::Vanarelay),
+            "velocity" => Some(Self::Velocity),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProxySection {
@@ -224,7 +236,7 @@ network_workers = 0
 # port is not reachable from the internet without the proxy.
 mode = "none"
 # Shared forwarding secret, at least 32 characters; must match the proxy configuration.
-# The environment variable VANADITE_PROXY_SECRET takes precedence.
+# The environment variables VANADITE_PROXY_MODE and VANADITE_PROXY_SECRET take precedence.
 secret = ""
 "#;
 
@@ -271,7 +283,23 @@ impl Config {
                 });
             }
         };
-        let config = Self::parse(&text, &display)?;
+        let mut config: Config = toml::from_str(&text).map_err(|e| ConfigError::Parse {
+            path: display.clone(),
+            message: e.to_string(),
+        })?;
+        if let Ok(mode) = std::env::var("VANADITE_PROXY_MODE")
+            && !mode.trim().is_empty()
+        {
+            config.proxy.mode =
+                ProxyMode::from_name(mode.trim()).ok_or_else(|| ConfigError::Invalid {
+                    path: "VANADITE_PROXY_MODE".into(),
+                    key: "proxy.mode",
+                    problem: format!(
+                        "unknown proxy mode \"{mode}\"; use none, vanarelay or velocity"
+                    ),
+                })?;
+        }
+        config.validate(&display)?;
         Ok((config, created))
     }
 

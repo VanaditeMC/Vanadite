@@ -15,8 +15,9 @@ mode = "vanarelay"
 secret = "at least 32 characters, identical on proxy and backend"
 ```
 
-The environment variable `VANADITE_PROXY_SECRET` overrides `proxy.secret`, so hosting panels
-can keep the secret out of the configuration file.
+The environment variables `VANADITE_PROXY_MODE` (`none`, `vanarelay` or `velocity`) and
+`VANADITE_PROXY_SECRET` override `proxy.mode` and `proxy.secret`, so hosting panels can keep
+the secret out of the configuration file.
 
 With a proxy mode set, Vanadite does not contact Mojang itself (`server.online_mode` is not
 used) and refuses every connection that does not carry a valid signature. The backend port must

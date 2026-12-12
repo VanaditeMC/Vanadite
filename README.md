@@ -53,6 +53,7 @@ Command-line options:
 | --- | --- |
 | `--dir <directory>` | Server directory for the world, `server-icon.png` and crash reports (default: current directory) |
 | `--config <file>` | Configuration file (default: `vanadite.toml` in the server directory) |
+| `--port <port>` | Listen on this port instead of the configured one (used by hosting panels) |
 | `--version` | Print the version |
 
 Set the `RUST_LOG` environment variable to change log verbosity, for example

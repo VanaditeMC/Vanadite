@@ -7,11 +7,12 @@ use std::process::ExitCode;
 use tracing_subscriber::EnvFilter;
 use vanadite_server::config::Config;
 
-const USAGE: &str = "Usage: vanadite [--config <file>] [--dir <directory>]
+const USAGE: &str = "Usage: vanadite [--config <file>] [--dir <directory>] [--port <port>]
 
 Options:
   --config <file>     configuration file (default: vanadite.toml in the server directory)
   --dir <directory>   server directory holding the world, icon and crash reports (default: .)
+  --port <port>       listen on this port instead of the one in the configuration
   --version           print the version and exit
   --help              print this help
 
@@ -20,18 +21,27 @@ Log verbosity can be changed with the RUST_LOG environment variable, e.g. RUST_L
 struct Args {
     config: Option<PathBuf>,
     dir: PathBuf,
+    port: Option<u16>,
 }
 
 fn parse_args() -> Result<Option<Args>, String> {
     let mut args = Args {
         config: None,
         dir: PathBuf::from("."),
+        port: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--config" => args.config = Some(it.next().ok_or("--config needs a file")?.into()),
             "--dir" => args.dir = it.next().ok_or("--dir needs a directory")?.into(),
+            "--port" => {
+                let value = it.next().ok_or("--port needs a port number")?;
+                match value.parse::<u16>() {
+                    Ok(port) if port > 0 => args.port = Some(port),
+                    _ => return Err(format!("invalid port {value}")),
+                }
+            }
             "--version" | "-V" => {
                 println!(
                     "Vanadite {} for Minecraft {} (protocol {})",
@@ -86,7 +96,10 @@ fn run(args: Args) -> anyhow::Result<()> {
     let config_path = args
         .config
         .unwrap_or_else(|| args.dir.join("vanadite.toml"));
-    let (config, created) = Config::load_or_create(&config_path)?;
+    let (mut config, created) = Config::load_or_create(&config_path)?;
+    if let Some(port) = args.port {
+        config.server.bind.set_port(port);
+    }
     if created {
         tracing::info!("Created default configuration at {}", config_path.display());
     }
