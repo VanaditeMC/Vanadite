@@ -13,6 +13,7 @@ fn test_config() -> Config {
     let mut c = Config::default();
     c.server.bind = "127.0.0.1:0".parse().expect("addr");
     c.server.online_mode = false;
+    c.server.default_game_mode = vanadite_server::config::GameMode::Creative;
     c.server.view_distance = 4;
     c.server.simulation_distance = 4;
     c.world.generator = GeneratorKind::Flat;
@@ -25,6 +26,63 @@ fn test_config() -> Config {
 
 fn block_id(name: &str) -> u32 {
     vanadite_data::default_state(name).0
+}
+
+#[test]
+fn normal_world_streams_mixed_biomes_at_block_resolution() -> anyhow::Result<()> {
+    use vanadite_world::{ChunkPos, Geometry, OverworldGenerator, WorldGenerator};
+    let mut config = test_config();
+    config.world.generator = GeneratorKind::Normal;
+    let seed = config.seed().expect("test seed");
+    let generator = OverworldGenerator::new(
+        seed,
+        Geometry {
+            min_y: MIN_Y,
+            height: 384,
+            sea_level: 63,
+            biome: 0,
+        },
+    );
+    let dir = tempfile::tempdir()?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let server = vanadite_server::start(config, dir.path())?;
+    let addr = server.local_addr().to_string();
+    let result = rt.block_on(async {
+        let mut c = TestClient::join(&addr, "Explorer").await?;
+        c.wait_for_spawn(3).await?;
+        for &(cx, cz) in &c.chunks {
+            let x = cx * 16;
+            let z = cz * 16;
+            let first = c.biome(x, MIN_Y, z, MIN_Y)?;
+            if [0, 4, 8, 12].into_iter().all(|dx| {
+                [0, 4, 8, 12]
+                    .into_iter()
+                    .all(|dz| c.biome(x + dx, MIN_Y, z + dz, MIN_Y).ok() == Some(first))
+            }) {
+                continue;
+            }
+            let expected = generator.generate(ChunkPos::new(cx, cz));
+            for y in [MIN_Y, 63, 64, 319] {
+                for dx in 0..16 {
+                    for dz in 0..16 {
+                        assert_eq!(
+                            Some(c.biome(x + dx, y, z + dz, MIN_Y)?),
+                            expected.biome(x + dx, y, z + dz)
+                        );
+                    }
+                }
+                assert_eq!(c.block_state(x, y, z, MIN_Y)?, expected.block(x, y, z).0);
+            }
+            return Ok(());
+        }
+        anyhow::bail!("fixture must include a biome boundary");
+    });
+    server.stop();
+    server.wait()?;
+    result
 }
 
 #[test]

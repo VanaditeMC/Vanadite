@@ -1,5 +1,5 @@
-//! Paletted containers in the exact representation the client expects, so that serializing a
-//! section is a straight copy (no re-encoding on the hot path).
+//! Block states use their wire representation. Biome samples stay compact in
+//! memory and VWF, and expand to block resolution when sent to the client.
 
 /// Which kind of values a container stores; determines size and bit-width rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,6 +239,10 @@ impl PalettedContainer {
 
     /// Writes the network form: bits, palette (if any), packed data without length prefix.
     pub fn write_network(&self, out: &mut Vec<u8>) {
+        if self.kind == ContainerKind::Biomes && self.bits != 0 {
+            self.write_block_biomes(out);
+            return;
+        }
         out.push(self.bits);
         if self.bits == 0 {
             write_var_u32(out, self.palette[0]);
@@ -252,6 +256,62 @@ impl PalettedContainer {
         }
         for w in &self.data {
             out.extend_from_slice(&w.to_be_bytes());
+        }
+    }
+
+    /// 26.4 uses 16³ biome entries for a level section. The 4³ noise
+    /// samples in VWF each cover a cube with a side length of four blocks.
+    fn write_block_biomes(&self, out: &mut Vec<u8>) {
+        // Even a direct noise palette has at most 64 distinct values, so the
+        // expanded section always fits an indirect biome palette (1..=8 bits).
+        let mut palette = [0u32; 64];
+        let mut count = 0;
+        let mut indices = [0u64; 64];
+        for (i, index) in indices.iter_mut().enumerate() {
+            let biome = self.get(i);
+            let slot = palette[..count]
+                .iter()
+                .position(|&id| id == biome)
+                .unwrap_or_else(|| {
+                    palette[count] = biome;
+                    count += 1;
+                    count - 1
+                });
+            *index = slot as u64;
+        }
+        let bits = ceil_log2(count as u32);
+        out.push(bits);
+        if bits == 0 {
+            write_var_u32(out, palette[0]);
+            return;
+        }
+        write_var_u32(out, count as u32);
+        for &id in &palette[..count] {
+            write_var_u32(out, id);
+        }
+
+        // X varies fastest. Values never straddle a 64-bit word.
+        let per = Self::per_long(bits);
+        let mut word = 0u64;
+        let mut used = 0;
+        for y in 0..16 {
+            for z in 0..16 {
+                let row = (y >> 2) * 16 + (z >> 2) * 4;
+                for &index in &indices[row..row + 4] {
+                    for _ in 0..4 {
+                        word |= index << (used * usize::from(bits));
+                        used += 1;
+                        if used == per {
+                            out.extend_from_slice(&word.to_be_bytes());
+                            word = 0;
+                            used = 0;
+                        }
+                    }
+                }
+            }
+        }
+        if used > 0 {
+            out.extend_from_slice(&word.to_be_bytes());
         }
     }
 
@@ -324,6 +384,37 @@ mod tests {
     }
 
     #[test]
+    fn block_resolution_biomes_keep_xyz_order_and_word_padding() {
+        for distinct in [1u32, 2, 3, 5, 9, 17, 33, 64] {
+            let samples: Vec<_> = (0..64).map(|i| (i * 23) % distinct).collect();
+            let b = PalettedContainer::from_values(ContainerKind::Biomes, &samples);
+            let mut out = Vec::new();
+            b.write_network(&mut out);
+            if distinct == 1 {
+                assert_eq!(out, [0, 0]);
+                continue;
+            }
+            // These test ids and palette lengths all fit one VarInt byte.
+            let bits = out[0] as usize;
+            let n = out[1] as usize;
+            assert_eq!(n, distinct as usize);
+            let per = 64 / bits;
+            let packed = &out[2 + n..];
+            assert_eq!(packed.len(), 4096usize.div_ceil(per) * 8);
+            for i in 0..4096 {
+                let w = i / per * 8;
+                let word = u64::from_be_bytes(packed[w..w + 8].try_into().expect("word"));
+                let idx = ((word >> (i % per * bits)) & ((1 << bits) - 1)) as usize;
+                let (x, y, z) = (i % 16, i / 256, (i / 16) % 16);
+                assert_eq!(
+                    u32::from(out[2 + idx]),
+                    samples[(y / 4) * 16 + (z / 4) * 4 + x / 4]
+                );
+            }
+        }
+    }
+
+    #[test]
     fn network_size_matches_spec() {
         let single = PalettedContainer::new(ContainerKind::Blocks, 1);
         let mut out = Vec::new();
@@ -341,8 +432,8 @@ mod tests {
         b.set(3, 1);
         let mut out = Vec::new();
         b.write_network(&mut out);
-        // 1 bit per entry -> 64 entries fit in one long
-        assert_eq!(out.len(), 1 + 1 + 2 + 8);
+        // 4096 block-resolution biomes at one bit per entry.
+        assert_eq!(out.len(), 1 + 1 + 2 + 64 * 8);
     }
 }
 

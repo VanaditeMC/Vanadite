@@ -299,12 +299,17 @@ impl TestClient {
             }
             cb::LEVEL_CHUNK_WITH_LIGHT => {
                 let chunk = p::LevelChunkWithLight::from_body(&r.body)?;
+                // The outer byte array can decode even when a section is truncated.
+                validate_overworld_sections(&chunk.data.0).with_context(|| {
+                    format!("invalid sections in chunk {}, {}", chunk.x, chunk.z)
+                })?;
                 self.chunks.insert((chunk.x, chunk.z));
                 self.chunk_data.insert((chunk.x, chunk.z), chunk.data.0);
             }
             cb::FORGET_LEVEL_CHUNK => {
                 let f = p::ForgetLevelChunk::from_body(&r.body)?;
                 self.chunks.remove(&(f.x, f.z));
+                self.chunk_data.remove(&(f.x, f.z));
             }
             cb::CHUNK_BATCH_FINISHED => {
                 self.send(&p::ChunkBatchReceived {
@@ -484,62 +489,97 @@ impl TestClient {
     /// Block state id at a position, decoded from received chunk data with an implementation
     /// independent of the server's encoder. `min_y` is the dimension's lowest block.
     pub fn block_state(&self, x: i32, y: i32, z: i32, min_y: i32) -> anyhow::Result<u32> {
+        self.section_value(x, y, z, min_y, false)
+    }
+
+    pub fn biome(&self, x: i32, y: i32, z: i32, min_y: i32) -> anyhow::Result<u32> {
+        self.section_value(x, y, z, min_y, true)
+    }
+
+    fn section_value(
+        &self,
+        x: i32,
+        y: i32,
+        z: i32,
+        min_y: i32,
+        biome: bool,
+    ) -> anyhow::Result<u32> {
         let data = self
             .chunk_data
             .get(&(x >> 4, z >> 4))
             .context("chunk not received")?;
         let target = ((y - min_y) >> 4) as usize;
         let mut r = vanadite_protocol::Reader::new(data);
+        let idx = ((((y - min_y) & 15) << 8) | ((z & 15) << 4) | (x & 15)) as usize;
         for section in 0..=target {
-            r.take(4)?; // block count + fluid count
-            let blocks = read_container(&mut r, 4096, 8)?;
-            read_container(&mut r, 64, 3)?;
-            if section == target {
-                let idx = ((((y - min_y) & 15) << 8) | ((z & 15) << 4) | (x & 15)) as usize;
-                return Ok(blocks[idx]);
+            r.take(4)?;
+            let blocks =
+                read_container(&mut r, false, (section == target && !biome).then_some(idx))?;
+            let biomes = read_container(&mut r, true, (section == target && biome).then_some(idx))?;
+            if let Some(value) = blocks.or(biomes) {
+                return Ok(value);
             }
         }
-        bail!("section out of range")
+        bail!("missing section")
     }
 }
 
-/// Reads a paletted container and returns all values.
+fn validate_overworld_sections(data: &[u8]) -> anyhow::Result<()> {
+    let dimension =
+        vanadite_data::dimension_type("minecraft:overworld").context("missing overworld")?;
+    let mut r = vanadite_protocol::Reader::new(data);
+    for section in 0..dimension.height / 16 {
+        r.take(4)?;
+        read_container(&mut r, false, None).with_context(|| format!("section {section} blocks"))?;
+        read_container(&mut r, true, None).with_context(|| format!("section {section} biomes"))?;
+    }
+    anyhow::ensure!(r.remaining() == 0, "trailing chunk section data");
+    Ok(())
+}
+
+/// The 26.4 chunk stream contains two block-resolution containers per section.
+/// Validate the full span even when the caller only wants one cell.
 fn read_container(
     r: &mut vanadite_protocol::Reader<'_>,
-    entries: usize,
-    max_indirect: u8,
-) -> anyhow::Result<Vec<u32>> {
+    biome: bool,
+    index: Option<usize>,
+) -> anyhow::Result<Option<u32>> {
     let bits = r.u8()?;
     if bits == 0 {
-        return Ok(vec![r.var_int()? as u32; entries]);
+        let v = r.var_int()?;
+        anyhow::ensure!(v >= 0, "negative registry id");
+        return Ok(index.map(|_| v as u32));
     }
-    let palette: Option<Vec<u32>> = if bits <= max_indirect {
-        let n = r.var_int()?;
-        Some(
-            (0..n)
-                .map(|_| r.var_int().map(|v| v as u32))
-                .collect::<Result<_, _>>()?,
-        )
-    } else {
-        None
-    };
-    let per = 64 / bits as usize;
-    let mask = (1u64 << bits) - 1;
-    let mut out = Vec::with_capacity(entries);
-    for _ in 0..entries.div_ceil(per) {
-        let word = u64::from_be_bytes(r.array::<8>()?);
-        for i in 0..per {
-            if out.len() == entries {
-                break;
-            }
-            let raw = ((word >> (i * bits as usize)) & mask) as usize;
-            out.push(match &palette {
-                Some(p) => *p.get(raw).context("palette index out of range")?,
-                None => raw as u32,
-            });
+    let mut palette = [0; 256];
+    let len = if bits <= 8 {
+        anyhow::ensure!(biome || bits >= 4, "undersized block palette");
+        let n = usize::try_from(r.var_int()?)?;
+        anyhow::ensure!((1..=1 << bits).contains(&n), "invalid palette length");
+        for v in &mut palette[..n] {
+            *v = u32::try_from(r.var_int()?)?;
         }
-    }
-    Ok(out)
+        n
+    } else {
+        let states = vanadite_data::BlockState::count();
+        anyhow::ensure!(
+            !biome && u32::from(bits) == (states - 1).ilog2() + 1,
+            "invalid direct width"
+        );
+        0
+    };
+    let per = 64 / usize::from(bits);
+    let data = r.take(4096usize.div_ceil(per) * 8)?;
+    let Some(i) = index else { return Ok(None) };
+    let start = i / per * 8;
+    let word = u64::from_be_bytes(data[start..start + 8].try_into()?);
+    let value = ((word >> ((i % per) * usize::from(bits))) & ((1u64 << bits) - 1)) as usize;
+    Ok(Some(if len == 0 {
+        value as u32
+    } else {
+        *palette[..len]
+            .get(value)
+            .context("palette index out of range")?
+    }))
 }
 
 impl TestClient {
@@ -573,5 +613,22 @@ impl TestClient {
             .as_ref()
             .and_then(|(_, items, _)| items.get(slot).copied())
             .unwrap_or((0, 0))
+    }
+}
+
+#[cfg(test)]
+mod section_tests {
+    use super::*;
+    #[test]
+    fn rejects_noise_sized_biomes_in_a_level_chunk() {
+        let mut bytes = vec![0; 6];
+        bytes.extend([1, 2, 42, 43]);
+        bytes.extend([0; 8]);
+        bytes.extend([0; 23 * 8]);
+        assert!(validate_overworld_sections(&bytes).is_err());
+        bytes.splice(18..18, [0; 63 * 8]);
+        validate_overworld_sections(&bytes).expect("full biome array");
+        bytes.push(0);
+        assert!(validate_overworld_sections(&bytes).is_err());
     }
 }
