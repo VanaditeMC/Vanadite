@@ -77,6 +77,11 @@ pub struct AquiferFunctions {
 }
 
 impl AquiferFunctions {
+    /// The preliminary surface level used for aquifer decisions.
+    pub fn surface_level(&self) -> NodeId {
+        self.surface_level
+    }
+
     pub fn parse(
         graph: &mut Graph,
         json: &Value,

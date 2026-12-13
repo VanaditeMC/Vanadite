@@ -6,6 +6,8 @@
 pub mod aquifer;
 pub mod climate;
 pub mod density;
+pub mod generator;
+pub mod material;
 pub mod noise;
 pub mod random;
 
@@ -48,6 +50,8 @@ pub struct Router {
     pub biomes: BiomeTable,
     pub aquifers: AquiferFunctions,
     pub sea_level: i32,
+    /// Climate ranges that make a good spawn, per climate dimension (unlisted: any).
+    spawn_targets: Vec<[(i64, i64); 6]>,
 }
 
 fn object<'a>(data: &'a Value, key: &str) -> Result<&'a serde_json::Map<String, Value>, String> {
@@ -90,7 +94,30 @@ impl Router {
         for (slot, name) in climate.iter_mut().zip(&roots[2..]) {
             *slot = id(name)?;
         }
+        let mut spawn_targets = Vec::new();
+        for target in data["settings"]["spawn_target"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let mut ranges = [(i64::MIN / 4, i64::MAX / 4); 6];
+            for (name, range) in target.as_object().ok_or("spawn target must be an object")? {
+                let slot = roots[2..]
+                    .iter()
+                    .position(|r| r == name)
+                    .ok_or_else(|| format!("spawn target on unknown climate function {name}"))?;
+                let bound = |i: usize| {
+                    range[i]
+                        .as_f64()
+                        .map(|v| quantize(v as f32))
+                        .ok_or("spawn target range must be two numbers")
+                };
+                ranges[slot] = (bound(0)?, bound(1)?);
+            }
+            spawn_targets.push(ranges);
+        }
         Ok(Self {
+            spawn_targets,
             final_density: id(&roots[0])?,
             chunk_surface_level: id(&roots[1])?,
             climate,
@@ -115,6 +142,65 @@ impl Router {
     pub fn climate(&self, sampler: &mut Sampler, qx: i32, qy: i32, qz: i32) -> [i64; 6] {
         let (x, y, z) = (qx * 4, qy * 4, qz * 4);
         self.climate.map(|id| quantize(sampler.sample(id, x, y, z)))
+    }
+
+    /// The preliminary surface level function.
+    pub fn aquifers_surface_level(&self) -> NodeId {
+        self.aquifers.surface_level()
+    }
+
+    /// Spawn fitness at a block column: the climate distance to the closest spawn target
+    /// (depth ignored), weighted far above the squared distance to the world origin.
+    fn spawn_fitness(&self, sampler: &mut Sampler, x: i32, z: i32) -> i64 {
+        let mut climate = self.climate(sampler, x >> 2, 0, z >> 2);
+        climate[4] = 0;
+        let distance = self
+            .spawn_targets
+            .iter()
+            .map(|ranges| {
+                climate
+                    .iter()
+                    .zip(ranges)
+                    .map(|(&v, &(min, max))| {
+                        let d = if v < min {
+                            min - v
+                        } else if v > max {
+                            v - max
+                        } else {
+                            0
+                        };
+                        d * d
+                    })
+                    .sum::<i64>()
+            })
+            .min()
+            .unwrap_or(0);
+        distance * 2048 * 2048 + i64::from(x) * i64::from(x) + i64::from(z) * i64::from(z)
+    }
+
+    /// The block column around which the world spawn is placed: the best spawn fitness
+    /// found by a coarse and a fine spiral search.
+    pub fn spawn_column(&self, sampler: &mut Sampler) -> (i32, i32) {
+        let mut best = ((0, 0), self.spawn_fitness(sampler, 0, 0));
+        for (max_radius, step) in [(2048.0_f32, 512.0_f32), (512.0, 32.0)] {
+            let origin = best.0;
+            let mut angle = 0.0_f32;
+            let mut radius = step;
+            while radius <= max_radius {
+                let x = origin.0 + (angle.sin() * radius) as i32;
+                let z = origin.1 + (angle.cos() * radius) as i32;
+                let fitness = self.spawn_fitness(sampler, x, z);
+                if fitness < best.1 {
+                    best = ((x, z), fitness);
+                }
+                angle += step / radius;
+                if angle > std::f32::consts::TAU {
+                    angle = 0.0;
+                    radius += step;
+                }
+            }
+        }
+        best.0
     }
 
     /// The biome at a quart position.

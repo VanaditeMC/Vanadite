@@ -161,11 +161,16 @@ impl BiomeTable {
     /// The closest entry's biome name for quantized climate values (the offset is zero).
     /// Ties go to the entry listed first.
     pub fn find(&self, climate: [i64; 6]) -> &str {
+        &self.biomes[self.find_index(climate)]
+    }
+
+    /// Like [`Self::find`], as an index into [`Self::biomes`].
+    pub fn find_index(&self, climate: [i64; 6]) -> usize {
         let mut target = [0; DIMS];
         target[..6].copy_from_slice(&climate);
         let mut best = (i64::MAX, usize::MAX);
         self.search(&self.tree.1, &target, &mut best);
-        &self.biomes[self.entries[best.1].1]
+        self.entries[best.1].1
     }
 
     fn search(&self, tree: &Tree, target: &[i64; DIMS], best: &mut (i64, usize)) {
