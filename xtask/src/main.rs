@@ -78,6 +78,30 @@ fn main() -> Result<()> {
             )?;
             Ok(())
         }
+        Some("rebuild-worldgen") => {
+            let cache = root.join(".mcdata").join(pinned_version(&root)?);
+            fs::write(
+                root.join("data/generated/worldgen.json"),
+                serde_json::to_vec(&worldgen(&cache.join("generated"))?)?,
+            )?;
+            Ok(())
+        }
+        Some("noise-probe") => {
+            let seed: i64 = args.get(1).map_or(Ok(12345), |s| s.parse())?;
+            let version = pinned_version(&root)?;
+            let cache = root.join(".mcdata").join(&version);
+            let out = cache.join(format!("noise-probe-{seed}.json"));
+            println!("Sampling the official noises and density functions for seed {seed} ...");
+            java_helper(
+                &root,
+                &cache.join("work"),
+                &version,
+                "NoiseProbe",
+                &[seed.to_string().as_ref(), "120".as_ref(), out.as_os_str()],
+            )?;
+            println!("Wrote {}", out.display());
+            Ok(())
+        }
         Some("worldgen-reference") => {
             let seed: i64 = args.get(1).map_or(Ok(12345), |s| s.parse())?;
             let version = pinned_version(&root)?;
@@ -110,7 +134,7 @@ fn main() -> Result<()> {
         }
         _ => {
             eprintln!(
-                "usage: cargo xtask <extract-data | rebuild-gameplay | worldgen-reference [seed] | check-version | set-version <id>>"
+                "usage: cargo xtask <extract-data | rebuild-gameplay | rebuild-worldgen | worldgen-reference [seed] | noise-probe [seed] | check-version | set-version <id>>"
             );
             std::process::exit(2);
         }
@@ -231,6 +255,10 @@ fn extract_data(root: &Path) -> Result<()> {
     let path = out_dir.join("vanadite-data.json");
     fs::write(&path, serde_json::to_vec(&out)?)?;
     let gameplay = gameplay(&generated, &properties)?;
+    fs::write(
+        out_dir.join("worldgen.json"),
+        serde_json::to_vec(&worldgen(&generated)?)?,
+    )?;
     fs::write(
         out_dir.join("gameplay.json"),
         serde_json::to_vec(&gameplay)?,
@@ -735,6 +763,52 @@ const RECIPE_TYPES: &[&str] = &[
 ];
 
 /// Gameplay data: block physics, item components, block loot tables and recipes.
+/// The overworld noise generator definition: noise settings, density functions, noises, material
+/// rules and biome parameter points, read by the `vanilla` world generator.
+fn worldgen(generated: &Path) -> Result<Value> {
+    fn tree(dir: &Path, prefix: &str, out: &mut Map<String, Value>) -> Result<()> {
+        for entry in fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+            let path = entry?.path();
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if path.is_dir() {
+                tree(&path, &format!("{prefix}{stem}/"), out)?;
+            } else {
+                out.insert(format!("minecraft:{prefix}{stem}"), read_json(&path)?);
+            }
+        }
+        Ok(())
+    }
+    let worldgen = generated.join("data").join("minecraft").join("worldgen");
+    let mut out = Map::new();
+    out.insert(
+        "settings".into(),
+        read_json(&worldgen.join("noise_settings").join("overworld.json"))?,
+    );
+    for (key, dir) in [
+        ("density_functions", "density_function"),
+        ("noises", "noise"),
+        ("material_rules", "material_rule"),
+        ("material_conditions", "material_condition"),
+    ] {
+        let mut entries = Map::new();
+        tree(&worldgen.join(dir), "", &mut entries)?;
+        out.insert(key.into(), Value::Object(entries));
+    }
+    out.insert(
+        "biome_parameters".into(),
+        read_json(
+            &generated
+                .join("reports")
+                .join("biome_parameters")
+                .join("minecraft")
+                .join("overworld.json"),
+        )?,
+    );
+    Ok(Value::Object(out))
+}
+
 fn gameplay(generated: &Path, properties: &Path) -> Result<Value> {
     let mut out = read_json(properties)?;
     let obj = out.as_object_mut().context("block properties")?;

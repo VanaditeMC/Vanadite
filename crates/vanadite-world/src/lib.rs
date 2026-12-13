@@ -9,6 +9,7 @@ pub mod overworld;
 pub mod palette;
 pub mod region;
 pub mod store;
+pub mod vanilla;
 
 use std::io;
 use std::sync::Arc;
