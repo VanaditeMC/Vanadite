@@ -27,6 +27,18 @@ pub struct BlockPhysics {
     pub friction: f32,
 }
 
+/// The sounds of a block (`minecraft:block_sound_set` entry).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SoundSet {
+    pub break_sound: String,
+    pub place_sound: String,
+    pub step_sound: String,
+    pub hit_sound: String,
+    pub fall_sound: String,
+    pub volume: f32,
+    pub pitch: f32,
+}
+
 /// Per-state properties.
 #[derive(Debug, Clone, Copy, Default)]
 struct StateInfo {
@@ -152,6 +164,8 @@ pub struct ItemData {
 #[derive(Debug)]
 struct Data {
     blocks: HashMap<String, BlockPhysics>,
+    /// Block name to sound set.
+    block_sounds: HashMap<String, SoundSet>,
     states: Vec<StateInfo>,
     shapes: Vec<Vec<[f64; 6]>>,
     items: HashMap<String, ItemData>,
@@ -174,9 +188,26 @@ fn f(v: &Value) -> f32 {
 }
 
 fn parse(v: &Value) -> Data {
+    let sets = &v["sound_sets"];
+    let mut block_sounds = HashMap::new();
     let mut blocks = HashMap::new();
     if let Some(map) = v["blocks"].as_object() {
         for (name, a) in map {
+            if let Some(set) = a[4].as_str().map(|s| &sets[s]).filter(|s| s.is_object()) {
+                let sound = |k: &str| set[k].as_str().unwrap_or_default().to_string();
+                block_sounds.insert(
+                    name.clone(),
+                    SoundSet {
+                        break_sound: sound("break_sound"),
+                        place_sound: sound("place_sound"),
+                        step_sound: sound("step_sound"),
+                        hit_sound: sound("hit_sound"),
+                        fall_sound: sound("fall_sound"),
+                        volume: set["volume"].as_f64().unwrap_or(1.0) as f32,
+                        pitch: set["pitch"].as_f64().unwrap_or(1.0) as f32,
+                    },
+                );
+            }
             blocks.insert(
                 name.clone(),
                 BlockPhysics {
@@ -239,6 +270,7 @@ fn parse(v: &Value) -> Data {
         .unwrap_or_default();
     Data {
         blocks,
+        block_sounds,
         states,
         shapes,
         items,
@@ -398,6 +430,11 @@ impl BlockState {
 }
 
 /// Item properties (by name). Unknown items have no special properties.
+/// The sound set of a block, `None` for fluids.
+pub fn block_sounds(name: &str) -> Option<&'static SoundSet> {
+    data().block_sounds.get(name)
+}
+
 pub fn item(name: &str) -> Option<&'static ItemData> {
     data().items.get(name)
 }
@@ -467,6 +504,16 @@ pub fn item_in_tag(item: &str, tag: &str) -> bool {
 mod tests {
     use super::*;
     use crate::default_state;
+
+    #[test]
+    fn block_sound_sets_come_from_the_registry() {
+        let grass = block_sounds("minecraft:grass_block").expect("grass");
+        assert_eq!(grass.place_sound, "minecraft:block.grass.place");
+        assert_eq!((grass.volume, grass.pitch), (1.0, 1.0));
+        let anvil = block_sounds("minecraft:anvil").expect("anvil");
+        assert_eq!(anvil.volume, 0.3);
+        assert!(block_sounds("minecraft:water").is_none());
+    }
 
     #[test]
     fn block_physics_match_vanilla() {

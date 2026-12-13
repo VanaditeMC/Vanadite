@@ -858,3 +858,104 @@ fn zombie_hits_and_death_are_heard_once_by_attacker_and_watcher() -> Result<()> 
         Ok(())
     })
 }
+
+#[test]
+fn others_hear_placing_breaking_and_footsteps_but_not_the_player_themself() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    run(dir.path(), |addr, cmd| async move {
+        let mut builder = TestClient::join(&addr, "Builder").await?;
+        builder.wait_for_spawn(1).await?;
+        let mut listener = TestClient::join(&addr, "Listener").await?;
+        listener.wait_for_spawn(1).await?;
+        let (x, y, z) = builder.position;
+        builder.move_to(x, y, z).await?;
+        assert!(cmd.send("give Builder dirt 4"));
+        builder
+            .process_until(|c, _| !c.inventory.is_empty())
+            .await?;
+
+        let dirt = vanadite_data::gameplay::block_sounds("minecraft:dirt").expect("dirt");
+        let grass = vanadite_data::gameplay::block_sounds("minecraft:grass_block").expect("grass");
+        let place = sound_id(&dirt.place_sound);
+        let step = sound_id(&grass.step_sound);
+        let dirt_state = vanadite_data::default_state("minecraft:dirt").0 as i32;
+
+        // Place dirt on the grass at x = 2, then break it in creative mode.
+        use_on(&mut builder, 2, -61, 1).await?;
+        assert!(cmd.send("gamemode creative Builder"));
+        builder
+            .process_until(|c, r| r.id == p::GameEvent::ID && c.acked_sequence >= 1)
+            .await?;
+        dig(
+            &mut builder,
+            p::action::START_DESTROY_BLOCK,
+            Position::new(2, -60, 0),
+            2,
+        )
+        .await?;
+        builder.process_until(|c, _| c.acked_sequence >= 2).await?;
+        // Walk three blocks along the ground: 3 * 0.6 = 1.8 step distance, one footstep.
+        for i in 1..=15 {
+            builder.move_to(x - f64::from(i) * 0.2, y, z).await?;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let mut other = (Vec::new(), Vec::new());
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        listener
+            .process_until(|c, r| {
+                let _ = c;
+                if r.id == p::SoundAt::ID
+                    && let Ok(s) = p::SoundAt::from_body(&r.body)
+                {
+                    other.0.push(s.sound.0);
+                }
+                if r.id == p::LevelEvent::ID
+                    && let Ok(e) = p::LevelEvent::from_body(&r.body)
+                {
+                    other.1.push((e.event, e.data));
+                }
+                tokio::time::Instant::now() >= deadline
+            })
+            .await?;
+        let mut own = (Vec::new(), Vec::new());
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+        builder
+            .process_until(|c, r| {
+                let _ = c;
+                if r.id == p::SoundAt::ID
+                    && let Ok(s) = p::SoundAt::from_body(&r.body)
+                {
+                    own.0.push(s.sound.0);
+                }
+                if r.id == p::LevelEvent::ID
+                    && let Ok(e) = p::LevelEvent::from_body(&r.body)
+                {
+                    own.1.push((e.event, e.data));
+                }
+                tokio::time::Instant::now() >= deadline
+            })
+            .await?;
+
+        assert_eq!(
+            other.0.iter().filter(|s| **s == place).count(),
+            1,
+            "{other:?}"
+        );
+        assert_eq!(
+            other.1,
+            vec![(p::level_event::BLOCK_DESTROYED, dirt_state)],
+            "the listener sees the block break once"
+        );
+        assert!(
+            other.0.contains(&step),
+            "the listener hears the footsteps: {other:?}"
+        );
+        assert!(
+            own.0.is_empty() && own.1.is_empty(),
+            "the builder hears itself locally: {own:?}"
+        );
+        Ok(())
+    })
+}

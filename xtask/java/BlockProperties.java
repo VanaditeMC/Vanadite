@@ -1,5 +1,5 @@
 // Development-time helper for `cargo xtask extract-data`: writes block properties that the
-// official data generator does not report (hardness, light, collision) as JSON.
+// official data generator does not report (hardness, light, collision, sound set) as JSON.
 // It runs against the official server jar and is never shipped.
 
 import java.io.FileWriter;
@@ -32,8 +32,13 @@ public class BlockProperties {
                 .append(block.defaultDestroyTime()).append(',')
                 .append(block.getExplosionResistance()).append(',')
                 .append(block.defaultBlockState().requiresCorrectToolForDrops() ? 1 : 0).append(',')
-                .append(block.getFriction()).append(']');
+                .append(block.getFriction()).append(',')
+                .append(block.defaultBlockState().getSounds().map(k -> "\"" + k.identifier() + "\"").orElse("null"))
+                .append(']');
             for (BlockState state : block.getStateDefinition().getPossibleStates()) {
+                if (!state.getSounds().equals(block.defaultBlockState().getSounds())) {
+                    System.err.println("sound set differs by state: " + state);
+                }
                 VoxelShape shape = state.getCollisionShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
                 StringBuilder boxes = new StringBuilder("[");
                 for (AABB b : shape.toAabbs()) {

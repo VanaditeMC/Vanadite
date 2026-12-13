@@ -64,6 +64,8 @@ pub struct Outbox {
     pub interactions: Vec<(i32, i32, i32)>,
     /// Dead players asking to respawn.
     pub respawns: Vec<i32>,
+    /// Sounds to play: (sound, player who does not hear it).
+    pub sounds: Vec<(super::sound::Sound, Option<i32>)>,
 }
 
 /// Preserve wire order for operations on shared menus, including closing and reopening
@@ -142,6 +144,10 @@ pub struct Player {
     /// A dig the client finished early: the server completes it once its own progress
     /// reaches the full block, as vanilla does (position, start, state, tool).
     pub delayed_destroy: Option<(BlockPos, Instant, BlockState, Option<Item>)>,
+    /// Footstep accounting: position at the last tick, distance walked, next step at.
+    step_from: (f64, f64, f64),
+    move_dist: f32,
+    next_step: f32,
     /// The item held by the mouse in an open window.
     pub cursor: Option<Stack>,
     /// Window state id, incremented on every change sent to the client.
@@ -269,6 +275,9 @@ impl Player {
             health: 20.0,
             digging: None,
             delayed_destroy: None,
+            step_from: pos,
+            move_dist: 0.0,
+            next_step: 1.0,
             cursor: None,
             state_id: 0,
             menu: None,
@@ -529,6 +538,7 @@ impl Player {
         self.update_pose(ctx);
         self.tick_vitals(ctx);
         self.tick_delayed_destroy(ctx, out);
+        self.tick_steps(ctx, out);
         self.keep_alive(ctx.now);
         self.stream_chunks(ctx, out);
     }
@@ -714,6 +724,65 @@ impl Player {
                 self.removed.get_or_insert(reason);
             }
         }
+    }
+
+    /// Footsteps for everyone else, as `Entity::applyMovementEmissionAndPlaySound` with the
+    /// emission rules of `Player::getMovementEmission`; the walking player's client plays its
+    /// own. Movement is summed per tick rather than per packet.
+    fn tick_steps(&mut self, ctx: &TickCtx<'_>, out: &mut Outbox) {
+        let from = std::mem::replace(&mut self.step_from, self.pos);
+        let (dx, dy, dz) = (
+            self.pos.0 - from.0,
+            self.pos.1 - from.1,
+            self.pos.2 - from.2,
+        );
+        let crouching = self.look.input & p::input::SHIFT != 0;
+        if self.pending_teleport.is_some()
+            || dx * dx + dy * dy + dz * dz > 100.0
+            || self.flying
+            || (self.on_ground && crouching)
+            || self.game_mode == GameMode::Spectator
+            || self.is_dead()
+        {
+            return;
+        }
+        let on = BlockPos::new(
+            self.pos.0.floor() as i32,
+            (self.pos.1 - 0.2).floor() as i32,
+            self.pos.2.floor() as i32,
+        );
+        use super::blocks::Blocks;
+        let state = ctx.world.or_air(on);
+        let climbable =
+            vanadite_data::gameplay::block_in_tag(state.block().name, "minecraft:climbable");
+        let dist = if climbable {
+            (dx * dx + dy * dy + dz * dz).sqrt()
+        } else {
+            (dx * dx + dz * dz).sqrt()
+        };
+        self.move_dist += dist as f32 * 0.6;
+        if self.move_dist <= self.next_step
+            || state.is_air()
+            || !(self.on_ground || climbable || (crouching && dy == 0.0))
+        {
+            return;
+        }
+        self.next_step = self.move_dist.floor() + 1.0;
+        let above = ctx.world.or_air(BlockPos::new(on.x, on.y + 1, on.z));
+        let tagged = |tag: &str| vanadite_data::gameplay::block_in_tag(above.block().name, tag);
+        let me = Some(self.entity_id);
+        let sounds = if tagged("minecraft:combination_step_sound_blocks") {
+            [
+                super::sound::step_sound(above, self.pos, 0.15, 1.0),
+                super::sound::step_sound(state, self.pos, 0.05, 0.8),
+            ]
+        } else if tagged("minecraft:inside_step_sound_blocks") {
+            [super::sound::step_sound(above, self.pos, 0.15, 1.0), None]
+        } else {
+            [super::sound::step_sound(state, self.pos, 0.15, 1.0), None]
+        };
+        out.sounds
+            .extend(sounds.into_iter().flatten().map(|s| (s, me)));
     }
 
     fn handle_move(

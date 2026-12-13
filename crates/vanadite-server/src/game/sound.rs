@@ -8,7 +8,7 @@ use super::Game;
 
 /// A sound to play at a position.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Sound {
+pub struct Sound {
     pub name: &'static str,
     pub source: i32,
     pub pos: (f64, f64, f64),
@@ -91,4 +91,58 @@ impl Game {
             );
         }
     }
+}
+
+impl Game {
+    /// A level event (particles and sounds the client derives itself) for players within
+    /// 64 blocks, except `except`.
+    pub(super) fn level_event(
+        &mut self,
+        event: i32,
+        pos: vanadite_world::BlockPos,
+        data: i32,
+        except: Option<i32>,
+    ) {
+        let packet = p::LevelEvent {
+            event,
+            pos: vanadite_protocol::Position::new(pos.x, pos.y, pos.z),
+            data,
+            global: false,
+        };
+        let center = (
+            f64::from(pos.x) + 0.5,
+            f64::from(pos.y) + 0.5,
+            f64::from(pos.z) + 0.5,
+        );
+        for player in &mut self.players {
+            let (dx, dy, dz) = (
+                player.pos.0 - center.0,
+                player.pos.1 - center.1,
+                player.pos.2 - center.2,
+            );
+            if Some(player.entity_id) != except
+                && player.removed.is_none()
+                && dx * dx + dy * dy + dz * dz < 64.0 * 64.0
+            {
+                player.send(&packet);
+            }
+        }
+    }
+}
+
+/// The step sound of a block, `share` of its volume (0.15 for steps, 0.05 when muffled).
+pub(super) fn step_sound(
+    state: vanadite_data::BlockState,
+    pos: (f64, f64, f64),
+    share: f32,
+    pitch: f32,
+) -> Option<Sound> {
+    let set = vanadite_data::gameplay::block_sounds(state.block().name)?;
+    Some(Sound {
+        name: &set.step_sound,
+        source: p::sound_source::PLAYERS,
+        pos,
+        volume: set.volume * share,
+        pitch: set.pitch * pitch,
+    })
 }

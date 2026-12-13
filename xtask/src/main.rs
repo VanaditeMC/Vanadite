@@ -744,6 +744,15 @@ fn gameplay(generated: &Path, properties: &Path) -> Result<Value> {
     }
     obj.insert("block_loot".into(), Value::Object(loot));
 
+    let mut sound_sets = Map::new();
+    for entry in fs::read_dir(generated.join("data/minecraft/block_sound_set"))? {
+        let path = entry?.path();
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            sound_sets.insert(format!("minecraft:{stem}"), read_json(&path)?);
+        }
+    }
+    obj.insert("sound_sets".into(), Value::Object(sound_sets));
+
     let mut predicates = Map::new();
     let dir = generated.join("data").join("minecraft").join("predicate");
     let mut files = Vec::new();

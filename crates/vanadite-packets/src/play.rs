@@ -1092,3 +1092,11 @@ pub mod sound_source {
     pub const NEUTRAL: i32 = 6;
     pub const PLAYERS: i32 = 7;
 }
+
+packet!(LevelEvent = cb::LEVEL_EVENT; { event: i32, pos: Position, data: i32, global: bool });
+
+/// Level event ids.
+pub mod level_event {
+    /// A block was destroyed: particles and break sound; the data is the block state id.
+    pub const BLOCK_DESTROYED: i32 = 2001;
+}

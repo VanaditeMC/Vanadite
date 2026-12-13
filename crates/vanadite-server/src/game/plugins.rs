@@ -320,6 +320,41 @@ impl Game {
     /// Broadcasts an accepted player block change and updates the blocks around it.
     pub(super) fn player_block_changed(&mut self, change: &PlayerBlock) {
         let mut positions = vec![change.pos];
+        // Breaking shows particles and plays the break sound for everyone else; the breaking
+        // player's client does that itself (`Block::playerWillDestroy`).
+        if !change.old.is_air()
+            && change.new != change.old
+            && change.new == super::blocks::remains(change.old)
+        {
+            self.level_event(
+                p::level_event::BLOCK_DESTROYED,
+                change.pos,
+                change.old.0 as i32,
+                Some(change.entity_id),
+            );
+        }
+        // Placing a block plays its place sound for everyone else (`BlockItem::place`).
+        if !change.new.is_air()
+            && change.new.block().name != change.old.block().name
+            && (change.old.is_air() || change.old.is_replaceable())
+            && let Some(set) = vanadite_data::gameplay::block_sounds(change.new.block().name)
+        {
+            let pos = change.pos;
+            self.play_sound(
+                super::sound::Sound {
+                    name: &set.place_sound,
+                    source: p::sound_source::BLOCKS,
+                    pos: (
+                        f64::from(pos.x) + 0.5,
+                        f64::from(pos.y) + 0.5,
+                        f64::from(pos.z) + 0.5,
+                    ),
+                    volume: (set.volume + 1.0) / 2.0,
+                    pitch: set.pitch * 0.8,
+                },
+                Some(change.entity_id),
+            );
+        }
         self.broadcast_block(change.pos, change.new);
         for &(pos, _, new) in &change.also {
             self.broadcast_block(pos, new);
@@ -400,6 +435,12 @@ impl Game {
             self.schedule_near(update.pos);
             self.broadcast_block(update.pos, update.new);
             if update.broken {
+                self.level_event(
+                    p::level_event::BLOCK_DESTROYED,
+                    update.pos,
+                    update.old.0 as i32,
+                    None,
+                );
                 self.block_entity_removed(update.pos);
                 self.drop_block_loot(update.pos, update.old, None);
             }

@@ -331,6 +331,9 @@ impl Game {
 
     /// Applies one region's cross-region effects. Runs sequentially in region order.
     fn apply(&mut self, out: Outbox) {
+        for (sound, except) in out.sounds.iter().copied() {
+            self.play_sound(sound, except);
+        }
         for (pos, state) in out.block_changes {
             self.schedule_near(pos);
             let payload = p::BlockUpdate {
