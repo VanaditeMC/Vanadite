@@ -808,12 +808,15 @@ packet!(MovePlayerStatusOnly = sb::MOVE_PLAYER_STATUS_ONLY; { flags: u8 });
 /// Player action statuses.
 pub mod action {
     pub const START_DESTROY_BLOCK: i32 = 0;
-    pub const ABORT_DESTROY_BLOCK: i32 = 1;
-    pub const STOP_DESTROY_BLOCK: i32 = 2;
-    pub const DROP_ALL_ITEMS: i32 = 3;
-    pub const DROP_ITEM: i32 = 4;
-    pub const RELEASE_USE_ITEM: i32 = 5;
-    pub const SWAP_ITEM_WITH_OFFHAND: i32 = 6;
+    pub const CHANGE_DESTROY_DIRECTION: i32 = 1;
+    pub const ABORT_DESTROY_BLOCK: i32 = 2;
+    pub const STOP_DESTROY_BLOCK: i32 = 3;
+    pub const DROP_ALL_ITEMS: i32 = 4;
+    pub const DROP_ITEM: i32 = 5;
+    pub const RELEASE_USE_ITEM: i32 = 6;
+    pub const CANCEL_USE_ITEM: i32 = 7;
+    pub const SWAP_ITEM_WITH_OFFHAND: i32 = 8;
+    pub const STAB: i32 = 9;
 }
 
 packet!(PlayerAction = sb::PLAYER_ACTION; { status: VarInt, pos: Position, face: u8, sequence: VarInt });

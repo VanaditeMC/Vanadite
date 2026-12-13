@@ -840,7 +840,7 @@ impl Player {
                 }
                 return;
             }
-            RELEASE_USE_ITEM => {
+            RELEASE_USE_ITEM | CANCEL_USE_ITEM => {
                 self.stop_using();
                 return;
             }
@@ -854,7 +854,11 @@ impl Player {
                 }
                 return;
             }
-            START_DESTROY_BLOCK | ABORT_DESTROY_BLOCK | STOP_DESTROY_BLOCK => {}
+            // A face change keeps the current mining progress and still needs an ack.
+            START_DESTROY_BLOCK
+            | CHANGE_DESTROY_DIRECTION
+            | ABORT_DESTROY_BLOCK
+            | STOP_DESTROY_BLOCK => {}
             _ => return,
         }
         let bp = BlockPos::new(a.pos.x, a.pos.y, a.pos.z);

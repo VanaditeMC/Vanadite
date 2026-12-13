@@ -113,6 +113,69 @@ fn mining_takes_time_and_drops_items_that_can_be_picked_up() -> anyhow::Result<(
     result
 }
 
+/// Use the 26.4 wire ordinals directly. Sharing the server constants here would
+/// conceal a shifted STOP_DESTROY_BLOCK being mistaken for DROP_ALL_ITEMS.
+#[test]
+fn protocol_778_finishing_grass_keeps_the_held_flowers() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let server = vanadite_server::start(survival_config(), dir.path())?;
+    let addr = server.local_addr().to_string();
+    let result = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut c = TestClient::join(&addr, "Gardener").await?;
+            c.wait_for_spawn(1).await?;
+            let (x, y, z) = c.position;
+            c.move_to(x, y, z).await?;
+            let grass = Position::new(1, MIN_Y + 3, 0);
+            let flowers = item_id("minecraft:dandelion");
+            let dirt = item_id("minecraft:dirt");
+            assert!(server.commands().send("give Gardener dandelion 3"));
+            c.process_until(|c, _| c.inventory.get(&0) == Some(&(flowers, 3)))
+                .await?;
+            let teleports = c.teleports;
+            dig(&mut c, 0, grass, 1).await?;
+            c.process_until(|c, _| c.acked_sequence >= 1).await?;
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+            dig(&mut c, 1, grass, 2).await?; // change destroy direction
+            dig(&mut c, 3, grass, 3).await?; // finish
+            c.process_until(|c, _| {
+                c.acked_sequence >= 3 || c.inventory.get(&0) != Some(&(flowers, 3))
+            })
+            .await?;
+            assert_eq!(
+                c.inventory.get(&0),
+                Some(&(flowers, 3)),
+                "finishing mining discarded the held stack"
+            );
+            if !c.block_updates.contains(&(grass, 0)) {
+                c.process_until(|c, _| c.block_updates.contains(&(grass, 0)))
+                    .await?;
+            }
+            c.move_to(1.5, f64::from(MIN_Y + 3), 0.5).await?;
+            c.process_until(|c, _| c.inventory.values().any(|s| *s == (dirt, 1)))
+                .await?;
+            assert_eq!(c.inventory.get(&0), Some(&(flowers, 3)));
+            assert_eq!(c.teleports, teleports);
+            let origin = Position::new(0, 0, 0);
+            dig(&mut c, 5, origin, 0).await?; // discard one
+            c.process_until(|c, _| c.inventory.get(&0) == Some(&(flowers, 2)))
+                .await?;
+            dig(&mut c, 4, origin, 0).await?; // discard the rest
+            c.process_until(|c, _| !c.inventory.contains_key(&0))
+                .await?;
+            anyhow::Ok(())
+        })
+        .await?
+    });
+    server.stop();
+    server.wait()?;
+    result
+}
+
 #[test]
 fn inventory_crafting_and_crafting_tables() -> anyhow::Result<()> {
     use p::click;
