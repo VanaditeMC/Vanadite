@@ -103,4 +103,7 @@ example (`cargo run -p vanadite-testclient --example join -- <proxy address> <na
 - A direct connection to a backend is refused.
 - A backend with a different secret refuses the login, and the proxy reports it.
 
-Not yet tested: a real Minecraft client through the proxy, and VanaRelay in online mode.
+On 2026-12-13, an online-mode VanaRelay forwarded two Fabric 26.4 logins to a
+Vanadite Survival backend on Windows after a mixed-biome chunk encoding fix.
+The real-client test did not cover switching between live backends. A stock client
+and the original Velocity proxy remain unverified.

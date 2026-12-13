@@ -4,11 +4,11 @@ Vanadite is an independent Minecraft: Java Edition server written in Rust. It is
 for unmodified vanilla clients and does not fork or contain code from Mojang or any other
 server. It is designed around region-based multithreading from the start.
 
-> **Status: early development (pre-alpha).** You can start a server, join it with an
-> unmodified client, walk around a generated world, break and place blocks and chat.
-> Most game mechanics are still missing. See [COMPATIBILITY.md](COMPATIBILITY.md) for the
-> exact, tested state and [ROADMAP.md](ROADMAP.md) for what comes next. Do not use
-> Vanadite for worlds you care about yet.
+> **Pre-alpha.** Survival is under development. The automated tests use a simulated
+> 26.4 client. Verification with an unmodified client is still pending. See
+> [COMPATIBILITY.md](COMPATIBILITY.md) and [ROADMAP.md](ROADMAP.md).
+> Use a disposable world or a backup. Saving upgrades world and player records,
+> which older builds cannot read.
 
 ## Supported Minecraft version
 
@@ -23,7 +23,9 @@ version manifest. This build targets **Minecraft 26.4 (protocol 778)**.
 - Network compression.
 - Configuration phase with the vanilla registries and tags.
 - Joining the world, chunk streaming, movement, tab list and chat.
-- Breaking and placing blocks (creative mode; survival breaking is basic).
+- Survival mining, item drops, tool wear, armour, experience, food, damage and respawning.
+- Crafting, recipe placement, storage containers, smelting and hopper transfers.
+- Block and sky light, farming, basic fluids and weather, four farm animals and zombies.
 - Vanadite's own world generator with biomes, rivers, mountains, caves, ores and trees (this is
   **not** vanilla terrain) and a flat generator.
 - The Vanadite World Format (VWF, `.vnd`): crash-safe, checksummed and compressed chunk
@@ -75,8 +77,8 @@ All options are documented in the generated `vanadite.toml`. Invalid values are 
 with the name of the offending key. A `server-icon.png` (64×64 PNG) in the server
 directory replaces the built-in icon.
 
-New players join in **creative mode** by default (`default_game_mode`), because survival
-mechanics are still incomplete.
+New players join in **survival mode** by default (`default_game_mode`). Existing
+configuration files and returning players keep their previous mode.
 
 ## Building from source
 
@@ -92,6 +94,10 @@ cargo xtask extract-data   # downloads the official server jar, runs the data ge
 cargo build --release      # produces target/release/vanadite
 cargo test --workspace
 ```
+
+With the official reports and pack files already cached, `cargo xtask rebuild-gameplay`
+refreshes the gameplay tables entirely in Rust. Run this after updating from a build
+whose generated data predates the enchantment definitions.
 
 `cargo xtask check-version` compares the targeted version with Mojang's version manifest.
 
