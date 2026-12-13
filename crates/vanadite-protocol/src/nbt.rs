@@ -153,6 +153,8 @@ pub struct Text {
     extra: Vec<Text>,
     /// Translation key shown in the client's language instead of `text`.
     translate: Option<String>,
+    /// Arguments of a translated text.
+    with: Vec<Text>,
 }
 
 impl Text {
@@ -162,6 +164,7 @@ impl Text {
             color: None,
             extra: Vec::new(),
             translate: None,
+            with: Vec::new(),
         }
     }
 
@@ -172,6 +175,15 @@ impl Text {
             color: None,
             extra: Vec::new(),
             translate: Some(key.into()),
+            with: Vec::new(),
+        }
+    }
+
+    /// A translated text with arguments, e.g. `death.attack.fall` with the player name.
+    pub fn translated_with(key: impl Into<String>, args: Vec<Text>) -> Self {
+        Self {
+            with: args,
+            ..Self::translated(key)
         }
     }
 
@@ -181,6 +193,7 @@ impl Text {
             color: Some(color),
             extra: Vec::new(),
             translate: None,
+            with: Vec::new(),
         }
     }
 
@@ -191,7 +204,14 @@ impl Text {
 
     pub fn to_tag(&self) -> Tag {
         if let Some(key) = &self.translate {
-            return Tag::Compound(vec![("translate".to_owned(), Tag::String(key.clone()))]);
+            let mut entries = vec![("translate".to_owned(), Tag::String(key.clone()))];
+            if !self.with.is_empty() {
+                entries.push((
+                    "with".to_owned(),
+                    Tag::List(self.with.iter().map(Text::to_compound).collect()),
+                ));
+            }
+            return Tag::Compound(entries);
         }
         if self.color.is_none() && self.extra.is_empty() {
             return Tag::String(self.text.clone());
@@ -218,7 +238,18 @@ impl Text {
 
     /// The text without formatting (for logs).
     pub fn to_plain(&self) -> String {
-        let mut s = self.text.clone();
+        let mut s = match &self.translate {
+            Some(key) if self.with.is_empty() => key.clone(),
+            Some(key) => format!(
+                "{key} ({})",
+                self.with
+                    .iter()
+                    .map(Text::to_plain)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            None => self.text.clone(),
+        };
         for e in &self.extra {
             s.push_str(&e.to_plain());
         }

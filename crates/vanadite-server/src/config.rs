@@ -108,6 +108,9 @@ pub struct ServerSection {
     pub compression_threshold: i32,
     pub compression_level: u32,
     pub default_game_mode: GameMode,
+    pub difficulty: Difficulty,
+    /// Whether players can hurt each other.
+    pub pvp: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -131,6 +134,30 @@ pub struct ThreadSection {
     pub chunk_workers: usize,
     /// Async network and I/O threads; 0 = number of CPU cores.
     pub network_workers: usize,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "lowercase")]
+pub enum Difficulty {
+    Peaceful,
+    Easy,
+    Normal,
+    Hard,
+}
+
+impl Difficulty {
+    pub fn id(self) -> u8 {
+        self as u8
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Difficulty::Peaceful => "peaceful",
+            Difficulty::Easy => "easy",
+            Difficulty::Normal => "normal",
+            Difficulty::Hard => "hard",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -213,7 +240,9 @@ impl Default for ServerSection {
             simulation_distance: 10,
             compression_threshold: 256,
             compression_level: 4,
-            default_game_mode: GameMode::Creative,
+            default_game_mode: GameMode::Survival,
+            difficulty: Difficulty::Easy,
+            pvp: true,
         }
     }
 }
@@ -250,7 +279,11 @@ compression_threshold = 256
 compression_level = 4
 # Game mode for new players: survival, creative, adventure or spectator.
 # Survival mechanics are still incomplete (see COMPATIBILITY.md).
-default_game_mode = "creative"
+default_game_mode = "survival"
+# peaceful, easy, normal or hard. Decides how far hunger can hurt (easy stops at 5 hearts).
+difficulty = "easy"
+# Whether players can hurt each other.
+pvp = true
 
 [world]
 directory = "world"

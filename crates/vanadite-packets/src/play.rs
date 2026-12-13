@@ -207,7 +207,11 @@ packet!(
 
 /// Game event ids.
 pub mod game_event {
+    pub const START_RAIN: u8 = 1;
+    pub const STOP_RAIN: u8 = 2;
     pub const CHANGE_GAME_MODE: u8 = 3;
+    pub const RAIN_LEVEL: u8 = 7;
+    pub const THUNDER_LEVEL: u8 = 8;
     pub const LEVEL_CHUNKS_LOAD_START: u8 = 13;
 }
 
@@ -429,6 +433,9 @@ packet!(
 pub mod entity_event {
     /// Operator permission level 0 to 4 is `PERMISSION_LEVEL_ALL + level`.
     pub const PERMISSION_LEVEL_ALL: u8 = 24;
+    pub const DEATH: u8 = 3;
+    /// Finishes eating or drinking on the client.
+    pub const USE_ITEM_COMPLETE: u8 = 9;
 }
 
 /// Swing animation types.
@@ -454,6 +461,10 @@ pub mod data {
 
     /// `ItemEntity`: the item stack.
     pub const ITEM: u8 = 8;
+    /// `Entity`: remaining air (int, 300 is full).
+    pub const AIR: u8 = 1;
+    /// `LivingEntity`: flags (0x01 using an item, 0x02 with the off hand).
+    pub const LIVING_FLAGS: u8 = 8;
     /// `LivingEntity`: health.
     pub const HEALTH: u8 = 9;
 
@@ -467,6 +478,7 @@ pub mod data {
     pub const SKIN_PARTS: u8 = 16;
 
     pub mod flags {
+        pub const ON_FIRE: u8 = 0x01;
         pub const CROUCHING: u8 = 0x02;
         pub const SPRINTING: u8 = 0x08;
         pub const FALL_FLYING: u8 = 0x80;
@@ -475,6 +487,7 @@ pub mod data {
     pub mod pose {
         pub const STANDING: i32 = 0;
         pub const FALL_FLYING: i32 = 1;
+        pub const SWIMMING: i32 = 3;
         pub const CROUCHING: i32 = 5;
     }
 }
@@ -543,45 +556,93 @@ impl Decode for EntityData {
     }
 }
 
-/// An item stack without data components. A count of 0 or less is the empty stack.
+/// Components supported on both inventory and equipment packets.
+/// Enchantments are sorted (registry id, level) pairs, padded with zero levels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ItemStack {
-    /// Id in the `minecraft:item` registry.
     pub item: i32,
     pub count: i32,
+    pub damage: u32,
+    pub enchantments: [(u8, u8); 8],
 }
 
 impl ItemStack {
-    pub const EMPTY: Self = Self { item: 0, count: 0 };
+    pub const EMPTY: Self = Self {
+        item: 0,
+        count: 0,
+        damage: 0,
+        enchantments: [(0, 0); 8],
+    };
+}
+
+fn component(name: &str) -> i32 {
+    vanadite_data::static_registry_id("minecraft:data_component_type", name)
+        .expect("required item component missing from generated data") as i32
 }
 
 impl Decode for ItemStack {
-    /// Reads stacks without data component changes only.
     fn decode(r: &mut Reader<'_>) -> Result<Self> {
         let count = r.var_int()?;
         if count <= 0 {
             return Ok(Self::EMPTY);
         }
-        let item = r.var_int()?;
-        if r.var_int()? != 0 || r.var_int()? != 0 {
-            return Err(ProtocolError::InvalidValue(
-                "item stack with data components",
-            ));
+        let mut stack = Self {
+            item: r.var_int()?,
+            count,
+            ..Self::EMPTY
+        };
+        let added = r.var_int()?;
+        if !(0..=2).contains(&added) || r.var_int()? != 0 {
+            return Err(ProtocolError::InvalidValue("item component patch"));
         }
-        Ok(Self { item, count })
+        for _ in 0..added {
+            let id = r.var_int()?;
+            if id == component("minecraft:damage") {
+                stack.damage = u32::try_from(r.var_int()?)
+                    .map_err(|_| ProtocolError::InvalidValue("negative item damage"))?;
+            } else if id == component("minecraft:enchantments") {
+                let n = r.var_int()?;
+                if !(0..=8).contains(&n) {
+                    return Err(ProtocolError::InvalidValue("enchantment count"));
+                }
+                for entry in &mut stack.enchantments[..n as usize] {
+                    *entry = (
+                        u8::try_from(r.var_int()?)
+                            .map_err(|_| ProtocolError::InvalidValue("enchantment id"))?,
+                        u8::try_from(r.var_int()?)
+                            .map_err(|_| ProtocolError::InvalidValue("enchantment level"))?,
+                    );
+                }
+            } else {
+                return Err(ProtocolError::InvalidValue("unsupported item component"));
+            }
+        }
+        Ok(stack)
     }
 }
 
 impl Encode for ItemStack {
     fn encode(&self, out: &mut Vec<u8>) {
-        match self {
-            s if s.count > 0 => {
-                write_var_int(out, s.count);
-                write_var_int(out, s.item);
-                write_var_int(out, 0); // added components
-                write_var_int(out, 0); // removed components
+        if self.count <= 0 {
+            write_var_int(out, 0);
+            return;
+        }
+        write_var_int(out, self.count);
+        write_var_int(out, self.item);
+        let n = self.enchantments.iter().filter(|e| e.1 != 0).count();
+        write_var_int(out, i32::from(self.damage != 0) + i32::from(n != 0));
+        write_var_int(out, 0);
+        if self.damage != 0 {
+            write_var_int(out, component("minecraft:damage"));
+            write_var_int(out, self.damage as i32);
+        }
+        if n != 0 {
+            write_var_int(out, component("minecraft:enchantments"));
+            write_var_int(out, n as i32);
+            for &(id, level) in self.enchantments.iter().filter(|e| e.1 != 0) {
+                write_var_int(out, i32::from(id));
+                write_var_int(out, i32::from(level));
             }
-            _ => write_var_int(out, 0),
         }
     }
 }
@@ -958,3 +1019,52 @@ packet!(ContainerSetSlot = cb::CONTAINER_SET_SLOT; { container_id: VarInt, state
 packet!(ContainerSetData = cb::CONTAINER_SET_DATA; { container_id: VarInt, property: i16, value: i16 });
 packet!(OpenScreen = cb::OPEN_SCREEN; { container_id: VarInt, menu_type: VarInt, title: Nbt });
 packet!(ClientboundContainerClose = cb::CONTAINER_CLOSE; { container_id: VarInt });
+
+/// A position with full precision (three doubles).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Vec3(pub f64, pub f64, pub f64);
+
+impl Encode for Vec3 {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.0.encode(out);
+        self.1.encode(out);
+        self.2.encode(out);
+    }
+}
+
+impl Decode for Vec3 {
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self(f64::decode(r)?, f64::decode(r)?, f64::decode(r)?))
+    }
+}
+
+packet!(LightUpdate = cb::LIGHT_UPDATE; { x: VarInt, z: VarInt, light: LightData });
+packet!(SetHeldSlot = cb::SET_HELD_SLOT; { slot: VarInt });
+packet!(Animate = cb::ANIMATE; {entity_id: VarInt, action: u8});
+pub mod animation {
+    pub const CRITICAL_HIT: u8 = 4;
+}
+packet!(SetExperience = cb::SET_EXPERIENCE; {progress: f32, level: VarInt, total: VarInt});
+packet!(PlaceRecipe = sb::PLACE_RECIPE; {container_id: VarInt, recipe: VarInt, max_items: bool});
+packet!(SetHealth = cb::SET_HEALTH; { health: f32, food: VarInt, saturation: f32 });
+packet!(Respawn = cb::RESPAWN; { spawn: SpawnInfo, data_to_keep: u8 });
+packet!(PlayerCombatKill = cb::PLAYER_COMBAT_KILL; { player_id: VarInt, message: Nbt });
+packet!(ChangeDifficulty = cb::CHANGE_DIFFICULTY; { difficulty: VarInt, locked: bool });
+packet!(SetEntityMotion = cb::SET_ENTITY_MOTION; { entity_id: VarInt, velocity: LpVec3 });
+// Damage taken by an entity: plays the hurt animation and sound. Entity ids of the cause and
+// the direct source are sent plus one (zero for none).
+packet!(DamageEvent = cb::DAMAGE_EVENT; {
+    entity_id: VarInt,
+    source_type: VarInt,
+    cause: VarInt,
+    direct: VarInt,
+    source_position: Option<Vec3>,
+});
+packet!(Interact = sb::INTERACT; { entity_id: VarInt, hand: VarInt, location: Vec3, secondary: bool });
+packet!(Attack = sb::ATTACK; { entity_id: VarInt });
+packet!(ClientCommand = sb::CLIENT_COMMAND; { action: VarInt });
+
+/// Client command actions.
+pub mod client_command {
+    pub const PERFORM_RESPAWN: i32 = 0;
+}

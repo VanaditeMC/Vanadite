@@ -48,7 +48,10 @@ pub fn spawn_payloads(target: &Player, entity_type: i32) -> Vec<Vec<u8>> {
         .to_payload(),
         p::SetEntityData {
             entity_id: VarInt(target.entity_id),
-            data: target.look.entity_data(),
+            data: target
+                .look
+                .entity_data()
+                .float(p::data::HEALTH, target.health),
         }
         .to_payload(),
     ];
@@ -88,7 +91,7 @@ impl Game {
                 look.data_dirty = false;
                 let data = p::SetEntityData {
                     entity_id: VarInt(player.entity_id),
-                    data: look.entity_data(),
+                    data: look.entity_data().float(p::data::HEALTH, player.health),
                 }
                 .to_payload();
                 // The player itself needs its own flags (gliding, pose) and skin parts.

@@ -177,6 +177,124 @@ fn specs() -> &'static [Spec] {
             },
         },
         Spec {
+            name: "summon",
+            aliases: &[],
+            level: 2,
+            usage: "/summon <entity> [x y z]",
+            description: "spawn a supported mob",
+            tree: |n| {
+                let mut node = lit(n);
+                for name in super::mobs::SPECIES {
+                    node = node.then(
+                        lit(name.trim_start_matches("minecraft:"))
+                            .exec()
+                            .then(arg("position", Arg::Vec3).exec()),
+                    );
+                }
+                node
+            },
+        },
+        Spec {
+            name: "weather",
+            aliases: &[],
+            level: 2,
+            usage: "/weather <clear|rain|thunder> [duration]",
+            description: "change overworld weather",
+            tree: |n| {
+                let mut node = lit(n);
+                for kind in ["clear", "rain", "thunder"] {
+                    node = node.then(
+                        lit(kind)
+                            .exec()
+                            .then(arg("duration", Arg::Time { min: 1 }).exec()),
+                    );
+                }
+                node
+            },
+        },
+        Spec {
+            name: "gamerule",
+            aliases: &[],
+            level: 2,
+            usage: "/gamerule <rule> [true|false]",
+            description: "read or change a world rule",
+            tree: |n| {
+                let mut node = lit(n);
+                for name in [
+                    "keep_inventory",
+                    "natural_health_regeneration",
+                    "advance_time",
+                    "advance_weather",
+                    "spawn_mobs",
+                ] {
+                    node = node.then(
+                        lit(name)
+                            .exec()
+                            .then(lit("true").exec())
+                            .then(lit("false").exec()),
+                    );
+                }
+                node.then(
+                    lit("random_tick_speed").exec().then(
+                        arg(
+                            "speed",
+                            Arg::Integer {
+                                min: Some(0),
+                                max: Some(255),
+                            },
+                        )
+                        .exec(),
+                    ),
+                )
+            },
+        },
+        Spec {
+            name: "kill",
+            aliases: &[],
+            level: 2,
+            usage: "/kill [targets]",
+            description: "kill selected players",
+            tree: |n| lit(n).exec().then(arg("targets", PLAYERS).exec()),
+        },
+        Spec {
+            name: "experience",
+            aliases: &["xp"],
+            level: 2,
+            usage: "/experience <add|set|query> <targets> [amount] [points|levels]",
+            description: "manage experience",
+            tree: |n| {
+                let units = |node: Node| node.then(lit("levels").exec()).then(lit("points").exec());
+                let amount = |min| units(arg("amount", Arg::Integer { min, max: None }).exec());
+                lit(n)
+                    .then(lit("add").then(arg("targets", PLAYERS).then(amount(None))))
+                    .then(lit("set").then(arg("targets", PLAYERS).then(amount(Some(0)))))
+                    .then(lit("query").then(units(arg("targets", PLAYERS))))
+            },
+        },
+        Spec {
+            name: "enchant",
+            aliases: &[],
+            level: 2,
+            usage: "/enchant <targets> <enchantment> [level]",
+            description: "enchant held items",
+            tree: |n| {
+                lit(n).then(
+                    arg("targets", PLAYERS).then(
+                        arg("enchantment", Arg::Word).exec().then(
+                            arg(
+                                "level",
+                                Arg::Integer {
+                                    min: Some(1),
+                                    max: Some(5),
+                                },
+                            )
+                            .exec(),
+                        ),
+                    ),
+                )
+            },
+        },
+        Spec {
             name: "time",
             aliases: &[],
             level: 2,
@@ -851,7 +969,8 @@ impl Game {
                 };
                 let mut out = Vec::new();
                 for i in targets {
-                    let left = self.players[i].give(item, count, max_stack);
+                    let left =
+                        self.players[i].give(super::player::Item::new(item), count, max_stack);
                     let who = self.players[i].profile.name.clone();
                     out.push(Text::plain(format!(
                         "Gave {} [{name}] to {who}",
@@ -887,6 +1006,183 @@ impl Game {
                         ))
                     })
                     .collect()
+            }
+            ("summon", [kind, coords @ ..]) => {
+                let name = format!(
+                    "minecraft:{}",
+                    kind.strip_prefix("minecraft:").unwrap_or(kind)
+                );
+                let base = self.sender_pos(sender);
+                let pos = if coords.is_empty() {
+                    base
+                } else {
+                    match position(coords, base) {
+                        Ok(v) => v,
+                        Err(e) => return err(e),
+                    }
+                };
+                if self.summon_mob(&name, pos) {
+                    ok(format!("Summoned {name}"))
+                } else {
+                    err("Unsupported mob or unloaded position")
+                }
+            }
+            ("weather", [kind, duration @ ..]) if duration.len() <= 1 => {
+                let state = match *kind {
+                    "clear" => 0,
+                    "rain" => 1,
+                    "thunder" => 2,
+                    _ => return usage(),
+                };
+                let duration = match duration.first() {
+                    None => None,
+                    Some(token) => match ticks(token) {
+                        Ok(v) if v > 0 => Some(v as i32),
+                        _ => return usage(),
+                    },
+                };
+                self.set_weather(state, duration);
+                ok(format!("Weather set to {kind}"))
+            }
+            ("gamerule", [key, values @ ..]) if values.len() <= 1 => {
+                if matches!(
+                    *key,
+                    "random_tick_speed" | "minecraft:random_tick_speed" | "randomTickSpeed"
+                ) {
+                    if let Some(value) = values.first() {
+                        let Ok(speed) = value.parse::<u8>() else {
+                            return usage();
+                        };
+                        self.level.random_tick_speed = speed;
+                    }
+                    return ok(format!("{key} = {}", self.level.random_tick_speed));
+                }
+                let rule = match key.strip_prefix("minecraft:").unwrap_or(key) {
+                    "keep_inventory" | "keepInventory" => &mut self.level.keep_inventory,
+                    "natural_health_regeneration" | "naturalRegeneration" => {
+                        &mut self.level.natural_regeneration
+                    }
+                    "advance_time" | "doDaylightCycle" => &mut self.level.daylight_cycle,
+                    "advance_weather" | "doWeatherCycle" => &mut self.level.advance_weather,
+                    "spawn_mobs" | "doMobSpawning" => &mut self.level.spawn_mobs,
+                    _ => return err("Unknown game rule"),
+                };
+                if let Some(value) = values.first() {
+                    let Ok(value) = value.parse::<bool>() else {
+                        return usage();
+                    };
+                    *rule = value;
+                }
+                let line = format!("{key} = {rule}");
+                if !values.is_empty() {
+                    self.broadcast_time()
+                }
+                ok(line)
+            }
+            ("kill", targets) if targets.len() <= 1 => {
+                let list = match self.select(sender, targets.first().copied().unwrap_or("@s")) {
+                    Ok(t) => t,
+                    Err(e) => return err(e),
+                };
+                let mut lines = vec![];
+                for i in list {
+                    let pl = &mut self.players[i];
+                    if pl.hurt(f32::MAX, "minecraft:generic_kill", None) {
+                        lines.push(Text::plain(format!("Killed {}", pl.profile.name)));
+                    }
+                }
+                lines
+            }
+            ("experience", [op, targets, params @ ..]) => {
+                use super::experience::{level_start, split};
+                let (amount, units) = match (*op, params) {
+                    ("query", [u]) => (0, *u),
+                    ("add" | "set", [value, rest @ ..]) if rest.len() <= 1 => {
+                        let Ok(n) = value.parse::<i32>() else {
+                            return usage();
+                        };
+                        if n < 0 && *op == "set" {
+                            return usage();
+                        }
+                        (n, rest.first().copied().unwrap_or("points"))
+                    }
+                    _ => return usage(),
+                };
+                if !matches!(units, "levels" | "points") {
+                    return usage();
+                }
+                let list = match self.select(sender, targets) {
+                    Ok(t) => t,
+                    Err(e) => return err(e),
+                };
+                let mut lines = vec![];
+                for i in list {
+                    let pl = &mut self.players[i];
+                    let (l, p, needed) = split(pl.experience);
+                    if *op != "query" {
+                        let total = if units == "levels" {
+                            let new = if *op == "set" {
+                                amount as u32
+                            } else {
+                                l.saturating_add_signed(amount)
+                            };
+                            let start = level_start(new);
+                            let span = level_start(new.saturating_add(1)) - start;
+                            if amount < 0 && amount.unsigned_abs() > l {
+                                0
+                            } else {
+                                start + span * u64::from(p) / u64::from(needed)
+                            }
+                        } else if *op == "set" {
+                            if amount as u32 >= needed {
+                                lines.push(Text::colored("Too many points for this level", "red"));
+                                continue;
+                            }
+                            level_start(l) + amount as u64
+                        } else {
+                            u64::from(pl.experience.saturating_add_signed(amount))
+                        };
+                        pl.experience = total.min(i32::MAX as u64) as u32;
+                        pl.send_experience();
+                    }
+                    let (lvl, pts, _) = split(pl.experience);
+                    let value = if units == "points" { pts } else { lvl };
+                    lines.push(Text::plain(format!(
+                        "{} has {value} {units}",
+                        pl.profile.name
+                    )));
+                }
+                lines
+            }
+            ("enchant", [targets, name, amount @ ..]) if amount.len() <= 1 => {
+                let list = match self.select(sender, targets) {
+                    Ok(t) => t,
+                    Err(e) => return err(e),
+                };
+                let Ok(level) = amount.first().copied().unwrap_or("1").parse::<u8>() else {
+                    return usage();
+                };
+                let name = format!(
+                    "minecraft:{}",
+                    name.strip_prefix("minecraft:").unwrap_or(name)
+                );
+                let mut lines = vec![];
+                for i in list {
+                    let pl = &mut self.players[i];
+                    let slot = pl.hand_slot(0);
+                    if let Some((item, 1)) = &mut pl.inventory[slot]
+                        && item.apply_enchantment(&name, level)
+                    {
+                        pl.send_slots(&[slot]);
+                        lines.push(Text::plain(format!(
+                            "Enchanted {}'s held item",
+                            pl.profile.name
+                        )));
+                    } else {
+                        lines.push(Text::colored("Cannot apply that enchantment", "red"));
+                    }
+                }
+                lines
             }
             ("time", ["set", value]) => {
                 let t = match *value {
@@ -1222,7 +1518,7 @@ impl Game {
             )),
             ("vanadite", ["status"]) => self.status(),
             ("save-all", []) => {
-                self.save(vanadite_world::SaveScope::All);
+                self.save_requested = true;
                 ok("Saving the world in the background")
             }
             ("stop", []) => {

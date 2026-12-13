@@ -1,119 +1,140 @@
-//! Background storage thread: all world and player writes happen here so that the tick thread
-//! never waits for disk I/O. Jobs run in submission order on one thread.
-
-use std::collections::HashSet;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+//! Single writer for tick-boundary checkpoints. The game thread captures state,
+//! while compression, journal publication and all disk I/O run on the worker.
+use std::collections::{HashMap, HashSet};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-use vanadite_vwf::{LevelData, PlayerData, VwfWorld};
-use vanadite_world::{ChunkPos, SaveScope, World};
+use vanadite_vwf::{LevelData, PlayerData, VwfChunkStorage, VwfWorld, drops::DropData};
+use vanadite_world::{ChunkPos, SaveScope, SaveSnapshot, World};
 
 #[derive(Debug)]
-pub enum StorageJob {
-    Players(Vec<(String, PlayerData)>),
-    World {
-        scope: SaveScope,
-        keep: Option<HashSet<ChunkPos>>,
-        level: LevelData,
-    },
+struct StorageJob {
+    chunks: SaveSnapshot,
+    players: Vec<(String, Arc<PlayerData>)>,
+    level: LevelData,
+    drops: Vec<DropData>,
 }
 
 #[derive(Debug)]
 pub struct StorageThread {
-    tx: Option<mpsc::Sender<StorageJob>>,
-    handle: Option<JoinHandle<()>>,
-    world_job_pending: Arc<AtomicBool>,
+    tx: mpsc::Sender<StorageJob>,
+    handle: JoinHandle<std::io::Result<()>>,
+    busy: Arc<AtomicBool>,
+    pending: Arc<Mutex<HashMap<String, Arc<PlayerData>>>>,
+    world: Arc<World>,
 }
 
 impl StorageThread {
-    pub fn start(world: Arc<World>, vwf: Arc<VwfWorld>) -> std::io::Result<Self> {
+    pub fn start(
+        world: Arc<World>,
+        vwf: Arc<VwfWorld>,
+        storage: VwfChunkStorage,
+    ) -> std::io::Result<Self> {
         let (tx, rx) = mpsc::channel::<StorageJob>();
-        let pending = Arc::new(AtomicBool::new(false));
-        let flag = pending.clone();
+        let busy = Arc::new(AtomicBool::new(false));
+        let flag = busy.clone();
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let written = pending.clone();
+        let writer = world.clone();
         let handle = std::thread::Builder::new()
             .name("vanadite-storage".into())
             .spawn(move || {
+                let mut last = Ok(());
                 for job in rx {
-                    match job {
-                        StorageJob::Players(players) => {
-                            for (uuid, data) in players {
-                                if let Err(e) = vwf.save_player(&uuid, &data) {
-                                    tracing::error!(
-                                        "failed to save player {} ({uuid}): {e}",
-                                        data.name
-                                    );
+                    let start = Instant::now();
+                    let result = writer.commit_snapshot(job.chunks, |chunks| {
+                        vwf.checkpoint(&storage, chunks, &job.level, &job.drops, &job.players)?;
+                        Ok(())
+                    });
+                    match result {
+                        Ok(stats) => {
+                            let mut latest = written.lock().expect("pending player data");
+                            for (uuid, data) in job.players {
+                                if latest.get(&uuid).is_some_and(|p| Arc::ptr_eq(p, &data)) {
+                                    latest.remove(&uuid);
                                 }
                             }
+                            last = Ok(());
+                            tracing::debug!(
+                                saved = stats.saved,
+                                unloaded = stats.unloaded,
+                                ms = start.elapsed().as_millis() as u64,
+                                "world checkpoint"
+                            );
                         }
-                        StorageJob::World { scope, keep, level } => {
-                            let start = Instant::now();
-                            let result = match &keep {
-                                Some(keep) => world.save(scope, |p| keep.contains(&p)),
-                                None => world.save(scope, |_| true),
-                            };
-                            match result {
-                                Ok(stats) => tracing::debug!(
-                                    saved = stats.saved,
-                                    unloaded = stats.unloaded,
-                                    loaded = world.chunks().len(),
-                                    ms = start.elapsed().as_millis() as u64,
-                                    "world save pass"
-                                ),
-                                Err(e) => tracing::error!("failed to save world chunks: {e}"),
-                            }
-                            if let Err(e) = vwf.save_level(&level) {
-                                tracing::error!("failed to save level data: {e}");
-                            }
-                            flag.store(false, Ordering::Release);
+                        Err(e) => {
+                            tracing::error!("failed to save world checkpoint: {e}");
+                            last = Err(e);
                         }
                     }
+                    flag.store(false, Ordering::Release);
                 }
+                last
             })?;
         Ok(Self {
-            tx: Some(tx),
-            handle: Some(handle),
-            world_job_pending: pending,
+            tx,
+            handle,
+            busy,
+            pending,
+            world,
         })
     }
 
-    pub fn save_players(&self, players: Vec<(String, PlayerData)>) {
-        if let Some(tx) = &self.tx
-            && !players.is_empty()
-        {
-            let _ = tx.send(StorageJob::Players(players));
-        }
+    pub fn pending_player(&self, uuid: &str) -> Option<PlayerData> {
+        self.pending
+            .lock()
+            .expect("pending player data")
+            .get(uuid)
+            .map(|p| (**p).clone())
     }
 
-    /// Queues a world save unless one is still running; returns whether it was queued.
+    pub fn stage_players(&self, players: impl IntoIterator<Item = (String, PlayerData)>) {
+        let mut pending = self.pending.lock().expect("pending player data");
+        pending.extend(players.into_iter().map(|(id, data)| (id, Arc::new(data))));
+    }
+
+    pub fn busy(&self) -> bool {
+        self.busy.load(Ordering::Acquire) && !self.handle.is_finished()
+    }
+
     pub fn save_world(
         &self,
-        scope: SaveScope,
         keep: Option<HashSet<ChunkPos>>,
         level: LevelData,
-    ) -> bool {
-        if self.world_job_pending.swap(true, Ordering::AcqRel) {
-            return false;
-        }
-        match &self.tx {
-            Some(tx) => tx.send(StorageJob::World { scope, keep, level }).is_ok(),
-            None => false,
-        }
+        drops: Vec<DropData>,
+    ) -> std::io::Result<()> {
+        self.busy.store(true, Ordering::Release);
+        let chunks = self.world.snapshot(SaveScope::All, |p| {
+            keep.as_ref().is_none_or(|k| k.contains(&p))
+        });
+        let players = self
+            .pending
+            .lock()
+            .expect("pending player data")
+            .iter()
+            .map(|(id, p)| (id.clone(), p.clone()))
+            .collect();
+        self.tx
+            .send(StorageJob {
+                chunks,
+                players,
+                level,
+                drops,
+            })
+            .map_err(|_| std::io::Error::other("storage worker stopped"))
     }
 
-    /// Queues a final full save regardless of pending jobs and waits for all jobs to finish.
-    pub fn finish(mut self, level: LevelData) {
-        if let Some(tx) = self.tx.take() {
-            let _ = tx.send(StorageJob::World {
-                scope: SaveScope::All,
-                keep: None,
-                level,
-            });
-        }
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
+    pub fn finish(self, level: LevelData, drops: Vec<DropData>) -> std::io::Result<()> {
+        let sent = self.save_world(None, level, drops);
+        drop(self.tx);
+        self.handle
+            .join()
+            .map_err(|_| std::io::Error::other("storage worker panicked"))??;
+        sent
     }
 }

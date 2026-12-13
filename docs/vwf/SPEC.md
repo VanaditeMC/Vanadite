@@ -3,14 +3,16 @@
 VWF is the default on-disk format of Vanadite. File extension: `.vnd`. All integers are
 **little-endian**. Checksums are CRC-32 (IEEE 802.3 polynomial, as in zlib).
 
-Design goals: crash safety without a journal, independent locking per region file, low
-write amplification (only changed chunks are written), detection of corruption, and
-independence from version-specific numeric ids.
+Region files support independent locking, checksum verification and recovery of
+individual writes. A temporary world journal groups dirty chunks and record files into
+a single checkpoint. Items and block states use names across versions.
 
 ## Directory layout
 
 ```text
 <world>/
+  checkpoint.vnd                       pending overworld checkpoint (CKPT), only during save or recovery
+  drops.vnd                            items and XP orbs (DROP)
   session.lock                         exclusive OS file lock held while a server uses the world
   level.vnd                            world metadata (record file, kind LEVL)
   players/<uuid>.vnd                   player data (record file, kind PLYR); <uuid> is hyphenated
@@ -121,6 +123,8 @@ length and UTF-8 bytes.
 
 Each **section** holds a block container (4096 entries, index `y * 256 + z * 16 + x`)
 followed by a biome container (64 entries, index `y * 16 + z * 4 + x` over 4×4×4 cells).
+This is the on-disk resolution. Protocol 778 transmits 4096 biome entries per level
+section. Each VWF sample supplies the biome of the 64 blocks in its cell.
 
 A **container** has these fields:
 
@@ -143,21 +147,29 @@ The **block entities** are a u32 count followed by that many entries:
 | 2 | Number of item stacks (u16) |
 | … | Per stack: slot (u8), item name (string), count (u8) |
 | 1 | Number of integers (u8) |
-| 4 × n | Type-specific integers (i32); for furnaces: remaining burn time, burn time of the
-  current fuel, cooking progress and total cooking time, in ticks |
+| 4 × n | Type-specific integers (i32) |
 
-Item components (durability, enchantments, names) are not stored yet.
+Furnaces store remaining burn ticks, initial burn ticks, cooking progress and cooking
+duration, followed by accumulated XP in thousandths (default 0 if absent). A hopper
+stores its transfer cooldown in ticks, 0 to 8. The saved cooldown reflects the last
+inventory change and can add a short delay on reload.
+
+An item key is a namespaced item name with an optional bracketed comma-separated
+list of integer fields. For example, `minecraft:iron_pickaxe[damage=8,minecraft:efficiency=3]`
+has eight points of wear and Efficiency III. The server supports up to eight
+enchantments. Other custom components remain unsupported. The same key format is
+used for players, containers and drops.
 
 Names unknown to the reading version (for example blocks removed in a newer version) are
 reported and replaced by `minecraft:air` or `minecraft:plains`. Converters must list such
 replacements to the user.
 
-## Record files (`level.vnd`, `players/*.vnd`)
+## Record files
 
 | Size | Field |
 | --- | --- |
 | 8 | Magic `VNDRECD\0` |
-| 4 | Kind: `LEVL` or `PLYR` |
+| 4 | Kind (`LEVL`, `PLYR`, `DROP` or `CKPT`) |
 | 2 | Record version |
 | 4 | Payload length (u32) |
 | … | Payload |
@@ -174,6 +186,16 @@ game time (i64), data version (i32).
 daylight cycle (u8: 1 the day clock advances, 0 it is frozen). Version 1 records read as day
 time 0 with the cycle enabled.
 
+**LEVL v3** appends keep inventory and natural health regeneration (two u8 flags,
+defaults 0 and 1). **LEVL v4** then appends the weather cycle flag (u8), weather
+(u8, 0 clear, 1 rain, 2 thunder), remaining ticks (i32), random tick speed (u8)
+and mob spawning flag (u8). Older levels enable weather and spawning and start clear
+with speed 3. Two lists follow, each prefixed with its i32 entry count.
+
+- Mob entries contain kind (string), position (3 × f64), health (f32), age (i32,
+  negative for babies, positive for breeding cooldown) and remaining love ticks (i32).
+- Scheduled block entries contain the due game tick (i64) and position (3 × i32).
+
 **PLYR, version 1:** name (string), dimension (string), x, y, z (3 × f64), yaw, pitch
 (2 × f32), game mode (u8: 0 survival, 1 creative, 2 adventure, 3 spectator),
 selected hotbar slot (u8).
@@ -182,6 +204,46 @@ selected hotbar slot (u8).
 (u8, player menu numbering: 5 to 8 armour, 9 to 35 main, 36 to 44 hotbar, 45 off hand), the item
 name (string such as `minecraft:stone`) and the count (u8). Item names instead of numeric ids keep
 inventories valid across Minecraft versions. Version 1 records read as an empty inventory.
+
+**PLYR v3** extends the slot mapping with the 2×2 grid (1–4), ender chest (46–72),
+cursor (73) and crafting table (74–82). Slot 0 is computed. The two grids and
+cursor return to inventory on login, with overflow dropped. The survival fields
+follow the last stack in this order.
+
+| Bytes | Field |
+| --- | --- |
+| 4 | Health (f32) |
+| 4 | Food (i32) |
+| 8 | Saturation and exhaustion (2 × f32) |
+| 12 | Food timer, air supply and fire ticks (3 × i32) |
+| 8 | Fall distance (f64) |
+| 4 | Total experience (i32) |
+
+Older records default to full health, food and air, saturation 5 and zero XP.
+
+**DROP v1** repeats entries to the end of the payload. Each contains position and
+velocity (6 × f64), age and pickup delay (2 × i32), item key (string, empty for an
+XP orb) and item count or XP value (i32). A missing file means no dropped entities.
+
+### Checkpoint and recovery
+
+**CKPT v1** embeds the following data. Each blob starts with a nonnegative i32 byte
+length. Record blobs contain the payload without the outer record header or CRC.
+
+1. LEVL v4 blob and DROP v1 blob.
+2. Player count (i32), then that many pairs of hyphenated UUID (string) and PLYR v3 blob.
+3. Repeated chunk x and z (2 × i32) and encoded overworld chunk blob until EOF.
+
+Publish the checksummed journal before applying any part of the batch. Update region
+files, player records, dropped entities and level in that order. Remove the journal
+only after successful writes. After acquiring the session lock, replay any remaining
+journal before loading the level. Replay replaces state and is safe to repeat after
+a partial application. An unreadable or unsupported journal must remain intact and
+prevent opening the world. The server ignores unfinished temporary files.
+
+The journal covers an interrupted save after publication. Changes since the last
+published checkpoint can be lost. Filesystem durability on sudden power loss has
+not been validated. Back up the entire stopped world before upgrading.
 
 ## Versioning
 

@@ -66,6 +66,18 @@ fn main() -> Result<()> {
     let root = workspace_root()?;
     match args.first().map(String::as_str) {
         Some("extract-data") => extract_data(&root),
+        Some("rebuild-gameplay") => {
+            let cache = root.join(".mcdata").join(pinned_version(&root)?);
+            let output = gameplay(
+                &cache.join("generated"),
+                &cache.join("block-properties.json"),
+            )?;
+            fs::write(
+                root.join("data/generated/gameplay.json"),
+                serde_json::to_vec(&output)?,
+            )?;
+            Ok(())
+        }
         Some("check-version") => check_version(&root),
         Some("set-version") => {
             let id = args
@@ -76,7 +88,9 @@ fn main() -> Result<()> {
             Ok(())
         }
         _ => {
-            eprintln!("usage: cargo xtask <extract-data | check-version | set-version <id>>");
+            eprintln!(
+                "usage: cargo xtask <extract-data | rebuild-gameplay | check-version | set-version <id>>"
+            );
             std::process::exit(2);
         }
     }
@@ -740,6 +754,29 @@ fn gameplay(generated: &Path, properties: &Path) -> Result<Value> {
         predicates.insert(format!("minecraft:{name}"), read_json(&path)?);
     }
     obj.insert("predicates".into(), Value::Object(predicates));
+
+    let mut enchantments = Map::new();
+    for entry in fs::read_dir(generated.join("data/minecraft/enchantment"))? {
+        let path = entry?.path();
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            let mut def = read_json(&path)?;
+            if let Some(props) = def.as_object_mut() {
+                props.retain(|k, _| {
+                    matches!(
+                        k.as_str(),
+                        "supported_items"
+                            | "exclusive_set"
+                            | "max_level"
+                            | "weight"
+                            | "min_cost"
+                            | "max_cost"
+                    )
+                });
+            }
+            enchantments.insert(format!("minecraft:{stem}"), def);
+        }
+    }
+    obj.insert("enchantments".into(), Value::Object(enchantments));
 
     let mut recipes = Map::new();
     let dir = generated.join("data").join("minecraft").join("recipe");

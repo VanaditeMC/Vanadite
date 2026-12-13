@@ -1,16 +1,16 @@
 //! Evaluates block loot tables from the data pack (the 26.4 format with `modifier` lists and
-//! predicate references). Enchantments do not exist yet, so silk touch and fortune never apply.
+//! predicate references).
 
+use super::player::{Item, item_name};
 use serde_json::Value;
 use vanadite_data::BlockState;
 use vanadite_data::gameplay::{block_loot, predicate};
 
 /// What a block was broken with.
 #[derive(Debug, Clone, Copy)]
-pub struct LootContext<'a> {
+pub struct LootContext {
     pub block: BlockState,
-    /// The tool's item name, if any.
-    pub tool: Option<&'a str>,
+    pub tool: Option<Item>,
 }
 
 /// A small, fast random number generator (SplitMix64) for loot and other game randomness.
@@ -42,7 +42,7 @@ impl Rng {
 }
 
 /// Item stacks dropped by breaking `ctx.block`: (item name, count).
-pub fn block_drops(ctx: &LootContext<'_>, rng: &mut Rng) -> Vec<(String, i32)> {
+pub fn block_drops(ctx: &LootContext, rng: &mut Rng) -> Vec<(String, i32)> {
     let Some(table) = block_loot(ctx.block.block().name) else {
         return Vec::new();
     };
@@ -70,12 +70,7 @@ pub fn block_drops(ctx: &LootContext<'_>, rng: &mut Rng) -> Vec<(String, i32)> {
 }
 
 /// Adds the stacks an entry produces; returns whether the entry applied (for alternatives).
-fn expand(
-    entry: &Value,
-    ctx: &LootContext<'_>,
-    rng: &mut Rng,
-    out: &mut Vec<(String, i32)>,
-) -> bool {
+fn expand(entry: &Value, ctx: &LootContext, rng: &mut Rng, out: &mut Vec<(String, i32)>) -> bool {
     if !conditions(&entry["condition"], ctx, rng) {
         return false;
     }
@@ -114,7 +109,7 @@ fn expand(
 }
 
 /// `condition` may be missing, one condition, a predicate reference or a list.
-fn conditions(v: &Value, ctx: &LootContext<'_>, rng: &mut Rng) -> bool {
+fn conditions(v: &Value, ctx: &LootContext, rng: &mut Rng) -> bool {
     match v {
         Value::Null => true,
         Value::Array(list) => list.iter().all(|c| condition(c, ctx, rng)),
@@ -122,7 +117,7 @@ fn conditions(v: &Value, ctx: &LootContext<'_>, rng: &mut Rng) -> bool {
     }
 }
 
-fn condition(c: &Value, ctx: &LootContext<'_>, rng: &mut Rng) -> bool {
+fn condition(c: &Value, ctx: &LootContext, rng: &mut Rng) -> bool {
     if let Some(reference) = c.as_str() {
         return predicate(reference).is_some_and(|p| condition(p, ctx, rng));
     }
@@ -136,9 +131,18 @@ fn condition(c: &Value, ctx: &LootContext<'_>, rng: &mut Rng) -> bool {
             .as_array()
             .is_none_or(|t| t.iter().all(|t| condition(t, ctx, rng))),
         "minecraft:random_chance" => rng.next_f32() < number(&c["chance"], rng) as f32,
-        // Without enchantments the level is 0: the first chance applies.
         "minecraft:table_bonus" => {
-            let chance = c["chances"].get(0).and_then(Value::as_f64).unwrap_or(0.0);
+            let level = ctx.tool.map_or(0, |t| {
+                t.level(c["enchantment"].as_str().unwrap_or_default())
+            });
+            let Some(chances) = c["chances"].as_array() else {
+                return false;
+            };
+            let chance = chances
+                .get(usize::from(level))
+                .or_else(|| chances.last())
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
             f64::from(rng.next_f32()) < chance
         }
         "minecraft:match_block" => {
@@ -170,11 +174,24 @@ fn condition(c: &Value, ctx: &LootContext<'_>, rng: &mut Rng) -> bool {
     }
 }
 
-fn tool_matches(predicate: &Value, tool: Option<&str>) -> bool {
-    // Enchantment requirements can never be met yet.
-    if predicate["predicates"]["minecraft:enchantments"].is_array() {
-        return false;
+fn tool_matches(predicate: &Value, tool: Option<Item>) -> bool {
+    if let Some(requirements) = predicate["predicates"]["minecraft:enchantments"].as_array() {
+        for req in requirements {
+            let Some(name) = req["enchantments"].as_str() else {
+                return false;
+            };
+            let level = u64::from(tool.map_or(0, |t| t.level(name)));
+            let range = &req["levels"];
+            if level == 0
+                || range["min"].as_u64().is_some_and(|n| level < n)
+                || range["max"].as_u64().is_some_and(|n| level > n)
+                || range.as_u64().is_some_and(|n| level != n)
+            {
+                return false;
+            }
+        }
     }
+    let tool = tool.and_then(item_name);
     match &predicate["items"] {
         Value::Null => true,
         Value::String(s) => tool.is_some_and(|t| match s.strip_prefix('#') {
@@ -186,7 +203,7 @@ fn tool_matches(predicate: &Value, tool: Option<&str>) -> bool {
     }
 }
 
-fn modifiers(v: &Value, ctx: &LootContext<'_>, rng: &mut Rng, mut count: i32) -> i32 {
+fn modifiers(v: &Value, ctx: &LootContext, rng: &mut Rng, mut count: i32) -> i32 {
     let list: Vec<&Value> = match v {
         Value::Null => return count,
         Value::Array(a) => a.iter().collect(),
@@ -198,7 +215,14 @@ fn modifiers(v: &Value, ctx: &LootContext<'_>, rng: &mut Rng, mut count: i32) ->
         }
         match m["type"].as_str().unwrap_or("") {
             "minecraft:set_count" => {
-                let n = number(&m["count"], rng).floor() as i32;
+                let spec = &m["count"];
+                let n = if spec["type"] == "minecraft:uniform" {
+                    let lo = number(&spec["min"], rng).floor() as i32;
+                    let hi = number(&spec["max"], rng).floor() as i32;
+                    lo + (rng.next_u64() % (hi - lo + 1).max(1) as u64) as i32
+                } else {
+                    number(spec, rng).floor() as i32
+                };
                 count = if m["add"].as_bool() == Some(true) {
                     count + n
                 } else {
@@ -206,11 +230,23 @@ fn modifiers(v: &Value, ctx: &LootContext<'_>, rng: &mut Rng, mut count: i32) ->
                 };
             }
             "minecraft:apply_bonus" => {
-                // Fortune level 0.
-                if m["formula"].as_str() == Some("minecraft:binomial_with_bonus_count") {
-                    let n = m["parameters"]["extra"].as_i64().unwrap_or(0);
-                    let p = m["parameters"]["probability"].as_f64().unwrap_or(0.0);
-                    count += (0..n).filter(|_| rng.next_f64() < p).count() as i32;
+                let level = i32::from(ctx.tool.map_or(0, |t| {
+                    t.level(m["enchantment"].as_str().unwrap_or_default())
+                }));
+                match m["formula"].as_str() {
+                    Some("minecraft:binomial_with_bonus_count") => {
+                        let n = m["parameters"]["extra"].as_i64().unwrap_or(0) + i64::from(level);
+                        let p = m["parameters"]["probability"].as_f64().unwrap_or(0.0);
+                        count += (0..n).filter(|_| rng.next_f64() < p).count() as i32;
+                    }
+                    Some("minecraft:ore_drops") if level > 0 => {
+                        count *= ((rng.next_u64() % (level + 2) as u64) as i32).max(1)
+                    }
+                    Some("minecraft:uniform_bonus_count") if level > 0 => {
+                        let multiplier = m["parameters"]["bonusMultiplier"].as_u64().unwrap_or(1);
+                        count += (rng.next_u64() % (multiplier * level as u64 + 1)) as i32;
+                    }
+                    _ => {}
                 }
             }
             "minecraft:limit_count" => {
@@ -258,7 +294,43 @@ mod tests {
     use super::*;
 
     fn drops(block: BlockState, tool: Option<&str>) -> Vec<(String, i32)> {
-        block_drops(&LootContext { block, tool }, &mut Rng::new(7))
+        block_drops(
+            &LootContext {
+                block,
+                tool: tool.and_then(super::super::player::item_id),
+            },
+            &mut Rng::new(7),
+        )
+    }
+
+    #[test]
+    fn silk_touch_fortune_and_inclusive_uniform_counts() {
+        let block = default_state("minecraft:diamond_ore");
+        let mut pick = super::super::player::item_id("minecraft:iron_pickaxe").expect("pick");
+        assert!(pick.apply_enchantment("minecraft:silk_touch", 1));
+        assert!(!pick.apply_enchantment("minecraft:fortune", 3));
+        let mut rng = Rng::new(10);
+        assert_eq!(
+            block_drops(
+                &LootContext {
+                    block,
+                    tool: Some(pick)
+                },
+                &mut rng
+            ),
+            [("minecraft:diamond_ore".into(), 1)]
+        );
+        let mut pick = Item::new(pick.id);
+        assert!(pick.apply_enchantment("minecraft:fortune", 3));
+        for (ore, tool, range) in [
+            (block, Some(pick), 1..=4),
+            (default_state("minecraft:redstone_ore"), None, 4..=5),
+        ] {
+            let counts: std::collections::BTreeSet<_> = (0..128)
+                .map(|_| block_drops(&LootContext { block: ore, tool }, &mut rng)[0].1)
+                .collect();
+            assert_eq!(counts, range.collect());
+        }
     }
 
     #[test]

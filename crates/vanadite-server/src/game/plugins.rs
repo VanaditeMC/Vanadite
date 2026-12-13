@@ -194,7 +194,23 @@ impl Game {
             .iter()
             .position(|p| p.entity_id == change.entity_id)
         {
-            self.players[i].send_inventory();
+            let player = &mut self.players[i];
+            if let Some((slot, item)) = change.spent {
+                if super::player::item_name(item).is_some_and(|name| name.ends_with("_bucket"))
+                    && player.inventory[slot].is_some_and(|(id, _)| {
+                        super::player::item_name(id) == Some("minecraft:bucket")
+                    })
+                {
+                    player.take_from_slot(slot, 1);
+                }
+                let max = i32::from(vanadite_data::item_max_stack(item.id).unwrap_or(1));
+                if player.inventory[slot].is_none() {
+                    player.inventory[slot] = Some((item, 1))
+                } else if player.give(item, 1, max) > 0 {
+                    player.pending_drops.push((item, 1))
+                }
+            }
+            player.send_inventory();
         }
         false
     }
@@ -310,7 +326,21 @@ impl Game {
             positions.push(pos);
         }
         if let Some(tool) = change.drops {
-            let tool = tool.and_then(super::player::item_name);
+            if let Some(player) = self
+                .players
+                .iter_mut()
+                .find(|p| p.entity_id == change.entity_id)
+            {
+                player.vitals.exhaustion = (player.vitals.exhaustion + 0.005).min(40.0);
+                if change.old.physics().hardness > 0.0
+                    && let Some(data) = tool
+                        .and_then(super::player::item_name)
+                        .and_then(vanadite_data::gameplay::item)
+                        .and_then(|i| i.tool.as_ref())
+                {
+                    player.wear(player.hand_slot(0), data.damage_per_block);
+                }
+            }
             self.drop_block_loot(change.pos, change.old, tool);
             for &(pos, old, _) in &change.also {
                 self.drop_block_loot(pos, old, tool);
@@ -324,17 +354,32 @@ impl Game {
         &mut self,
         pos: BlockPos,
         state: vanadite_data::BlockState,
-        tool: Option<&str>,
+        tool: Option<super::player::Item>,
     ) {
         let physics = state.physics();
         let block = state.block().name;
         if physics.requires_tool
             && !tool
+                .and_then(super::player::item_name)
                 .and_then(vanadite_data::gameplay::item)
                 .and_then(|i| i.tool.as_ref())
                 .is_some_and(|t| t.correct_for(block))
         {
             return;
+        }
+        if tool.is_none_or(|t| t.level("minecraft:silk_touch") == 0) {
+            let (lo, hi) = super::experience::mining_xp(block);
+            if hi > 0 {
+                let xp = lo + (self.rng.next_u64() % u64::from(hi - lo + 1)) as u32;
+                self.spawn_experience(
+                    (
+                        f64::from(pos.x) + 0.5,
+                        f64::from(pos.y) + 0.5,
+                        f64::from(pos.z) + 0.5,
+                    ),
+                    xp,
+                );
+            }
         }
         let ctx = super::loot::LootContext { block: state, tool };
         for (item, count) in super::loot::block_drops(&ctx, &mut self.rng) {
@@ -347,10 +392,12 @@ impl Game {
     /// Runs neighbour updates for changed positions and broadcasts their results.
     pub(super) fn after_block_changes(&mut self, positions: &[BlockPos]) {
         for &pos in positions {
+            self.schedule_near(pos);
             self.block_entity_removed(pos);
         }
         let updates = super::blocks::neighbor_updates(&*self.world, positions);
         for update in updates {
+            self.schedule_near(update.pos);
             self.broadcast_block(update.pos, update.new);
             if update.broken {
                 self.block_entity_removed(update.pos);

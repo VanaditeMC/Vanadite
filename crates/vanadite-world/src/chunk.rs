@@ -268,47 +268,11 @@ impl Chunk {
         longs
     }
 
-    /// Sky light per section from one below to one above the world (len = sections + 2).
-    /// `None` means "all zero". Light travels straight down: plants, glass and similar blocks let
-    /// it through, water, ice and leaves dim it by one per block, and other blocks stop it.
-    /// Horizontal propagation is not modelled yet.
+    /// Sky light of this isolated column, including the two boundary sections.
+    /// Use the loaded entry's light for propagation from adjacent columns.
     pub fn sky_light(&self) -> Vec<Option<Box<[u8; 2048]>>> {
-        let n = self.sections.len();
-        let mut out: Vec<Option<Box<[u8; 2048]>>> = (0..n + 2).map(|_| None).collect();
-        out[n + 1] = Some(Box::new([0xff; 2048]));
-        let mut level = [15u8; 256];
-        for si in (0..n).rev() {
-            let section = &self.sections[si];
-            let mut arr = [0u8; 2048];
-            let mut any = false;
-            for y in (0..16usize).rev() {
-                for z in 0..16usize {
-                    for x in 0..16usize {
-                        let col = z * 16 + x;
-                        if level[col] > 0 && !section.is_empty() {
-                            let s = section.get(x, y, z);
-                            if !s.is_air() {
-                                level[col] = match sky_filter(s) {
-                                    Filter::Clear => level[col],
-                                    Filter::Dim => level[col].saturating_sub(1),
-                                    Filter::Opaque => 0,
-                                };
-                            }
-                        }
-                        let l = level[col];
-                        if l > 0 {
-                            any = true;
-                            let idx = Section::index(x, y, z);
-                            arr[idx >> 1] |= l << ((idx & 1) * 4);
-                        }
-                    }
-                }
-            }
-            if any {
-                out[si + 1] = Some(Box::new(arr));
-            }
-        }
-        out
+        let light = crate::light::LightColumn::new(self);
+        (0..light.layers()).map(|i| light.packed(i, true)).collect()
     }
 
     /// Concatenated network form of all sections.
@@ -369,93 +333,4 @@ mod tests {
         let top = light[24].as_ref().expect("lit");
         assert_eq!(top[0] & 0xf, 15);
     }
-}
-
-/// How a block affects sky light passing down through it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Filter {
-    Clear,
-    Dim,
-    Opaque,
-}
-
-/// Sky-light behaviour by block, derived once from block names. This is an approximation until
-/// per-block light properties come from the data generator.
-fn sky_filter(state: BlockState) -> Filter {
-    static TABLE: std::sync::OnceLock<Vec<Filter>> = std::sync::OnceLock::new();
-    let table = TABLE.get_or_init(|| {
-        (0..BlockState::count())
-            .map(|id| {
-                let s = BlockState(id);
-                let name = s.block().name.trim_start_matches("minecraft:");
-                if s.fluid() == Fluid::Water
-                    || name.ends_with("leaves")
-                    || name == "ice"
-                    || name == "frosted_ice"
-                {
-                    Filter::Dim
-                } else if is_clear(name) {
-                    Filter::Clear
-                } else {
-                    Filter::Opaque
-                }
-            })
-            .collect()
-    });
-    table
-        .get(state.0 as usize)
-        .copied()
-        .unwrap_or(Filter::Opaque)
-}
-
-fn is_clear(name: &str) -> bool {
-    const EXACT: &[&str] = &[
-        "air",
-        "cave_air",
-        "void_air",
-        "short_grass",
-        "tall_grass",
-        "fern",
-        "large_fern",
-        "dead_bush",
-        "bush",
-        "sugar_cane",
-        "cactus",
-        "snow",
-        "vine",
-        "dandelion",
-        "poppy",
-        "blue_orchid",
-        "allium",
-        "azure_bluet",
-        "oxeye_daisy",
-        "cornflower",
-        "lily_of_the_valley",
-        "sunflower",
-        "lilac",
-        "rose_bush",
-        "peony",
-        "lily_pad",
-        "kelp",
-        "kelp_plant",
-        "seagrass",
-        "tall_seagrass",
-        "ladder",
-        "lever",
-        "torch",
-        "wall_torch",
-        "redstone_wire",
-    ];
-    EXACT.contains(&name)
-        || name.contains("glass")
-        || name.ends_with("_sapling")
-        || name.ends_with("_tulip")
-        || name.ends_with("_torch")
-        || name.ends_with("_button")
-        || name.ends_with("_pressure_plate")
-        || name.ends_with("_sign")
-        || name.ends_with("rail")
-        || name.ends_with("_carpet")
-        || name.ends_with("_fence")
-        || name.ends_with("_fence_gate")
 }

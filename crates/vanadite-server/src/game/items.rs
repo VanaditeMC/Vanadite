@@ -4,9 +4,11 @@
 
 use std::collections::HashSet;
 
+use super::player::Item;
 use vanadite_packets::Packet;
-use vanadite_packets::play::{self as p, ItemStack};
+use vanadite_packets::play as p;
 use vanadite_protocol::{LpVec3, Uuid, VarInt};
+use vanadite_vwf::drops::DropData;
 use vanadite_world::BlockPos;
 
 use super::Game;
@@ -24,7 +26,7 @@ const THROWN_PICKUP_DELAY: u32 = 40;
 pub struct ItemEntity {
     pub id: i32,
     uuid: Uuid,
-    pub item: i32,
+    pub item: Item,
     pub count: i32,
     pub pos: (f64, f64, f64),
     vel: (f64, f64, f64),
@@ -34,7 +36,7 @@ pub struct ItemEntity {
     /// Players that have this item spawned.
     viewers: HashSet<i32>,
     sent_pos: (f64, f64, f64),
-    count_dirty: bool,
+    pub(super) count_dirty: bool,
     /// Thrown by this player (they cannot pick it up again right away).
     thrower: Option<i32>,
 }
@@ -67,20 +69,67 @@ impl ItemEntity {
     fn data_payload(&self) -> Vec<u8> {
         p::SetEntityData {
             entity_id: VarInt(self.id),
-            data: p::EntityData::default().item_stack(
-                p::data::ITEM,
-                ItemStack {
-                    item: self.item,
-                    count: self.count,
-                },
-            ),
+            data: p::EntityData::default().item_stack(p::data::ITEM, self.item.stack(self.count)),
         }
         .to_payload()
     }
 }
 
 impl Game {
-    fn new_uuid(&mut self) -> Uuid {
+    pub(super) fn restore_drops(&mut self) -> std::io::Result<()> {
+        for d in self.vwf.load_drops()? {
+            if d.item.is_empty() {
+                let id = self.allocate_entity_id();
+                let uuid = self.new_uuid();
+                self.orbs.push(super::experience::Orb {
+                    id,
+                    uuid,
+                    pos: d.pos,
+                    velocity: d.velocity,
+                    value: d.amount,
+                    age: d.age as u16,
+                    viewers: HashSet::new(),
+                });
+            } else {
+                let Some(item) = Item::from_saved_name(&d.item) else {
+                    return Err(std::io::Error::other("unrecognized saved drop"));
+                };
+                if d.amount > super::crafting::max_stack(item) as u32 {
+                    return Err(std::io::Error::other("invalid saved stack size"));
+                }
+                let [vx, vy, vz] = d.velocity;
+                self.spawn_item(d.pos, (vx, vy, vz), item, d.amount as i32, d.delay, None);
+                if let Some(drop) = self.items.last_mut() {
+                    drop.age = d.age;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn saved_drops(&self) -> Vec<DropData> {
+        self.items
+            .iter()
+            .map(|d| DropData {
+                pos: d.pos,
+                velocity: [d.vel.0, d.vel.1, d.vel.2],
+                age: d.age,
+                delay: d.pickup_delay,
+                item: d.item.saved_name().expect("valid item"),
+                amount: d.count as u32,
+            })
+            .chain(self.orbs.iter().map(|o| DropData {
+                pos: o.pos,
+                velocity: o.velocity,
+                age: u32::from(o.age),
+                delay: 0,
+                item: String::new(),
+                amount: o.value,
+            }))
+            .collect()
+    }
+
+    pub(super) fn new_uuid(&mut self) -> Uuid {
         let a = self.rng.next_u64();
         let b = self.rng.next_u64();
         // Version 4, IETF variant.
@@ -99,7 +148,7 @@ impl Game {
     }
 
     /// Drops `count` of `item` at the centre of a block, as broken blocks do.
-    pub(super) fn drop_at_block(&mut self, pos: BlockPos, item: i32, count: i32) {
+    pub(super) fn drop_at_block(&mut self, pos: BlockPos, item: Item, count: i32) {
         let x = f64::from(pos.x) + 0.5 + (self.rng.next_f64() - 0.5) * 0.5;
         let y = f64::from(pos.y) + 0.5 + (self.rng.next_f64() - 0.5) * 0.5 - SIZE / 2.0;
         let z = f64::from(pos.z) + 0.5 + (self.rng.next_f64() - 0.5) * 0.5;
@@ -116,12 +165,12 @@ impl Game {
         &mut self,
         pos: (f64, f64, f64),
         vel: (f64, f64, f64),
-        item: i32,
+        item: Item,
         mut count: i32,
         pickup_delay: u32,
         thrower: Option<i32>,
     ) {
-        let max = vanadite_data::item_max_stack(item)
+        let max = vanadite_data::item_max_stack(item.id)
             .map_or(64, i32::from)
             .max(1);
         while count > 0 {
@@ -148,7 +197,7 @@ impl Game {
     }
 
     /// An item thrown by a player (Q key or dropped out of the inventory).
-    pub(super) fn throw_item(&mut self, player: usize, item: i32, count: i32) {
+    pub(super) fn throw_item(&mut self, player: usize, item: Item, count: i32) {
         let pl = &self.players[player];
         let (yaw, pitch) = (pl.rot.0.to_radians(), pl.rot.1.to_radians());
         let pos = (pl.pos.0, pl.pos.1 + 1.62 - 0.3, pl.pos.2);
@@ -164,12 +213,17 @@ impl Game {
 
     /// Moves, merges, picks up and despawns items, and sends them to players.
     pub(super) fn tick_items(&mut self) {
+        if self.items.is_empty() {
+            return;
+        }
         let world = self.world.clone();
         let min_y = f64::from(world.geometry.min_y);
         let mut removed = Vec::new();
         for item in &mut self.items {
-            item.age += 1;
-            item.pickup_delay = item.pickup_delay.saturating_sub(1);
+            if item.count == 0 {
+                removed.push(item.id);
+                continue;
+            }
             let chunk = BlockPos::new(
                 item.pos.0.floor() as i32,
                 item.pos.1.floor() as i32,
@@ -179,6 +233,8 @@ impl Game {
             if world.loaded_chunk(chunk).is_none() {
                 continue;
             }
+            item.age += 1;
+            item.pickup_delay = item.pickup_delay.saturating_sub(1);
             // Gravity and drag as for vanilla items.
             item.vel.1 -= 0.04;
             let in_water = world
@@ -226,6 +282,7 @@ impl Game {
                 removed.push(item.id);
             }
         }
+        self.items.retain(|i| !removed.contains(&i.id));
         self.merge_items();
         self.pick_up_items(&mut removed);
         self.items.retain(|i| !removed.contains(&i.id));
@@ -250,7 +307,7 @@ impl Game {
                 if a.item != b.item {
                     continue;
                 }
-                let max = vanadite_data::item_max_stack(a.item).map_or(64, i32::from);
+                let max = vanadite_data::item_max_stack(a.item.id).map_or(64, i32::from);
                 if a.count + b.count > max {
                     continue;
                 }
@@ -261,6 +318,8 @@ impl Game {
                     a.count += add;
                     a.count_dirty = true;
                     a.age = a.age.min(age);
+                    let delay = a.pickup_delay.max(self.items[j].pickup_delay);
+                    self.items[i].pickup_delay = delay;
                     gone.insert(j);
                 }
             }
@@ -289,7 +348,7 @@ impl Game {
                 {
                     continue;
                 }
-                let max = vanadite_data::item_max_stack(item.item).map_or(64, i32::from);
+                let max = vanadite_data::item_max_stack(item.item.id).map_or(64, i32::from);
                 let left = self.players[pi].give(item.item, item.count, max);
                 let taken = item.count - left;
                 if taken == 0 {
@@ -336,19 +395,14 @@ impl Game {
         self.despawn_items_for_all(removed);
         let entity_type = self.item_entity_type;
         let server_vd = i32::from(self.shared.config.server.view_distance);
-        let players: Vec<(
-            i32,
-            std::collections::HashSet<vanadite_world::ChunkPos>,
-            vanadite_world::ChunkPos,
-            i32,
-        )> = self
+        let players: Vec<_> = self
             .players
             .iter()
             .filter(|p| p.removed.is_none())
             .map(|p| {
                 (
                     p.entity_id,
-                    p.loaded.clone(),
+                    &p.loaded,
                     p.chunk(),
                     p.view_distance(server_vd),
                 )
@@ -418,6 +472,12 @@ impl Game {
 
     /// Spawns every item a player can see when it joins or respawns.
     pub(super) fn forget_items_for(&mut self, entity_id: i32) {
+        for mob in &mut self.mobs {
+            mob.viewers.remove(&entity_id);
+        }
+        for orb in &mut self.orbs {
+            orb.viewers.remove(&entity_id);
+        }
         for item in &mut self.items {
             item.viewers.remove(&entity_id);
         }

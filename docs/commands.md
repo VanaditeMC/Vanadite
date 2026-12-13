@@ -19,6 +19,12 @@ may run every command; a leading `/` is optional there.
 | `/give <targets> <item> [count]` | 2 | Fills existing stacks first, then empty slots. |
 | `/clear [targets] [item]` | 2 | |
 | `/time set\|add\|query ...` | 2 | `set day/noon/night/midnight/<time>`; times accept `t`, `s` and `d` suffixes. |
+| `/kill [targets]` | 2 | Players only. |
+| `/experience`, `/xp` | 2 | `add` or `set` with targets, amount and optional `points` or `levels`. Use `query` with a player and unit. |
+| `/enchant <targets> <enchantment> [level]` | 2 | Checks held items, level and conflicts. Only some enchantments have gameplay effects. |
+| `/weather <clear\|rain\|thunder> [duration]` | 2 | Overworld weather. |
+| `/gamerule <rule> [value]` | 2 | Boolean rules are `advance_time`, `advance_weather`, `keep_inventory`, `natural_health_regeneration` and `spawn_mobs`. Integer `random_tick_speed` accepts 0–255. |
+| `/summon <entity> [x y z]` | 2 | Cow, sheep, chicken, pig or zombie in a loaded chunk. |
 | `/say <message>` | 2 | |
 | `/setworldspawn [x y z]` | 2 | |
 | `/kick <targets> [reason]` | 3 | |
@@ -34,8 +40,8 @@ may run every command; a leading `/` is optional there.
 Coordinates may be absolute (`100 64 -20`) or relative (`~ ~1 ~`). Whole-number `x` and `z`
 values target the centre of the block. Local coordinates (`^`) are not supported yet.
 
-Targets are player names or the selectors `@s`, `@p`, `@a`, `@r` and `@e`. Players are the
-only entities so far, so `@e` selects all players. Selector arguments such as
+Targets are player names or the selectors `@s`, `@p`, `@a`, `@r` and `@e`. The selector implementation
+currently restricts `@e` to players. Selector arguments such as
 `@a[distance=..10]` are not supported yet. Items are given by name (`stone` or
 `minecraft:stone`); item components are not supported yet.
 

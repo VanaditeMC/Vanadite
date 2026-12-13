@@ -4,6 +4,7 @@
 
 pub mod chunk;
 pub mod generator;
+pub mod light;
 pub mod overworld;
 pub mod palette;
 pub mod region;
@@ -61,6 +62,9 @@ pub struct World {
     chunks: ChunkStore,
     generator: Box<dyn WorldGenerator>,
     storage: Box<dyn ChunkStorage>,
+    /// An emergency save must not race an older autosave to disk.
+    save_guard: parking_lot::Mutex<()>,
+    pending_light: light::PendingLight,
 }
 
 impl std::fmt::Debug for World {
@@ -79,6 +83,14 @@ pub enum SaveScope {
     All,
     /// Only dirty chunks that are being unloaded.
     Unloading,
+}
+
+/// Captured between ticks. Entries stay pinned until the writer confirms their versions.
+#[derive(Debug)]
+pub struct SaveSnapshot {
+    chunks: Vec<Chunk>,
+    versions: Vec<(Arc<ChunkEntry>, u64)>,
+    unload: Vec<ChunkPos>,
 }
 
 /// Result of a save pass.
@@ -101,6 +113,8 @@ impl World {
             chunks: ChunkStore::new(),
             generator,
             storage,
+            save_guard: parking_lot::Mutex::new(()),
+            pending_light: light::PendingLight::default(),
         }
     }
 
@@ -143,7 +157,9 @@ impl World {
             // A newly generated chunk is dirty so that it gets persisted.
             None => ChunkEntry::new(self.generator.generate(pos), true),
         };
-        Ok(self.chunks.insert(entry))
+        let entry = self.chunks.insert(entry);
+        self.pending_light.border(pos);
+        Ok(entry)
     }
 
     /// Block entity at a position, if its chunk is loaded and it has one.
@@ -162,15 +178,16 @@ impl World {
             return false;
         };
         let key = (pos.x, pos.y, pos.z);
-        if entry.read().block_entities.get(&key) == entity.as_ref() {
-            return true;
-        }
-        let mut chunk = entry.write();
-        match entity {
-            Some(e) => chunk.block_entities.insert(key, e),
-            None => chunk.block_entities.remove(&key),
-        };
-        true
+        entry.update(|chunk| {
+            if chunk.block_entities.get(&key) == entity.as_ref() {
+                return (true, false);
+            }
+            match entity {
+                Some(e) => chunk.block_entities.insert(key, e),
+                None => chunk.block_entities.remove(&key),
+            };
+            (true, true)
+        })
     }
 
     /// Block at a position, or `None` if its chunk is not loaded.
@@ -183,38 +200,90 @@ impl World {
     /// Sets a block in a loaded chunk; returns the previous state, or `None` if the chunk is not
     /// loaded or `y` is outside the world.
     pub fn set_block(&self, pos: BlockPos, state: BlockState) -> Option<BlockState> {
+        self.edit_block(pos, None, state)
+    }
+
+    /// Changes a block only if it still has the expected state. Exactly one
+    /// successful change can grant loot when two regions mine the same block.
+    pub fn replace_block(&self, pos: BlockPos, expected: BlockState, state: BlockState) -> bool {
+        expected != state && self.edit_block(pos, Some(expected), state).is_some()
+    }
+
+    fn edit_block(
+        &self,
+        pos: BlockPos,
+        expected: Option<BlockState>,
+        state: BlockState,
+    ) -> Option<BlockState> {
         let entry = self.chunks.get(pos.chunk())?;
-        let old = entry.read().block(pos.x, pos.y, pos.z);
         if pos.y < self.geometry.min_y || pos.y >= self.geometry.min_y + self.geometry.height {
             return None;
         }
-        if old == state {
-            return Some(old);
+        let previous = entry.update(|chunk| {
+            let old = chunk.block(pos.x, pos.y, pos.z);
+            if expected.is_some_and(|s| s != old) {
+                return (None, false);
+            }
+            if old == state {
+                return (Some(old), false);
+            }
+            let result = chunk.set_block(pos.x, pos.y, pos.z, state);
+            (result, result.is_some())
+        })?;
+        if previous != state && light::properties_changed(previous, state) {
+            self.pending_light.rebuild(pos.chunk());
         }
-        entry.write().set_block(pos.x, pos.y, pos.z, state)
+        Some(previous)
     }
 
     /// Saves dirty chunks and unloads the chunks for which `keep` returns false. With
     /// [`SaveScope::Unloading`] only chunks that are about to be unloaded are written.
     pub fn save(&self, scope: SaveScope, keep: impl Fn(ChunkPos) -> bool) -> io::Result<SaveStats> {
+        let _guard = self.save_guard.lock();
+        self.commit_snapshot(self.snapshot(scope, keep), |chunks| {
+            if !chunks.is_empty() {
+                self.storage.save(chunks)?;
+                self.storage.flush()?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn snapshot(&self, scope: SaveScope, keep: impl Fn(ChunkPos) -> bool) -> SaveSnapshot {
         let mut snapshots = Vec::new();
         let mut versions = Vec::new();
         let mut unload = Vec::new();
         for (pos, entry) in self.chunks.entries() {
             let kept = keep(pos);
             if entry.is_dirty() && (scope == SaveScope::All || !kept) {
+                let chunk = entry.read();
                 let v = entry.version();
-                snapshots.push(entry.read().clone());
+                snapshots.push(chunk.clone());
                 versions.push((entry.clone(), v));
             }
             if !kept {
                 unload.push(pos);
             }
         }
-        if !snapshots.is_empty() {
-            self.storage.save(&snapshots)?;
-            self.storage.flush()?;
+        SaveSnapshot {
+            chunks: snapshots,
+            versions,
+            unload,
         }
+    }
+
+    /// The caller serialises writes. Only acknowledge the exact versions written.
+    pub fn commit_snapshot(
+        &self,
+        batch: SaveSnapshot,
+        write: impl FnOnce(&[Chunk]) -> io::Result<()>,
+    ) -> io::Result<SaveStats> {
+        let SaveSnapshot {
+            chunks: snapshots,
+            versions,
+            unload,
+        } = batch;
+        write(&snapshots)?;
         for (entry, v) in versions {
             entry.mark_saved(v);
         }
@@ -222,7 +291,13 @@ impl World {
         // loaded and is written by the next pass.
         let unloaded = unload
             .into_iter()
-            .filter(|&pos| self.chunks.remove_if_idle(pos))
+            .filter(|&pos| {
+                let removed = self.chunks.remove_if_idle(pos);
+                if removed {
+                    self.pending_light.border(pos);
+                }
+                removed
+            })
             .count();
         Ok(SaveStats {
             saved: snapshots.len(),
@@ -334,5 +409,38 @@ mod tests {
             None,
             "not loaded"
         );
+    }
+
+    #[test]
+    fn only_one_concurrent_miner_can_replace_the_block() {
+        let world = World::new(
+            "w",
+            geometry(),
+            Box::new(FlatGenerator::new(geometry())),
+            Box::new(NoStorage),
+        );
+        let pos = BlockPos::new(-1, 0, 0);
+        let entry = world.load_or_generate(pos.chunk()).expect("chunk");
+        let stone = vanadite_data::default_state("minecraft:stone");
+        world.set_block(pos, stone);
+        let version = entry.version();
+        let gate = std::sync::Barrier::new(8);
+        let wins = std::thread::scope(|s| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        gate.wait();
+                        world.replace_block(pos, stone, BlockState::AIR)
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|w| usize::from(w.join().expect("miner")))
+                .sum::<usize>()
+        });
+        assert_eq!(wins, 1);
+        assert_eq!(entry.version(), version + 1);
+        assert_eq!(world.block(pos), Some(BlockState::AIR));
     }
 }

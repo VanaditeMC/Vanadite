@@ -12,7 +12,9 @@
 //!
 //! The format specification lives in `docs/vwf/SPEC.md`.
 
+mod checkpoint;
 pub mod chunk_codec;
+pub mod drops;
 pub mod record;
 pub mod region;
 
@@ -68,6 +70,16 @@ impl From<VwfError> for std::io::Error {
     }
 }
 
+/// Living entities in the overworld. Entity ids are allocated per runtime.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MobData {
+    pub kind: String,
+    pub pos: (f64, f64, f64),
+    pub health: f32,
+    pub age: i32,
+    pub love: i32,
+}
+
 /// World metadata stored in `level.vnd`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LevelData {
@@ -82,12 +94,88 @@ pub struct LevelData {
     pub day_time: i64,
     /// Whether the day clock advances. Version 2.
     pub daylight_cycle: bool,
+    pub keep_inventory: bool,
+    pub natural_regeneration: bool,
+    pub mobs: Vec<MobData>,
+    pub spawn_mobs: bool,
+    pub advance_weather: bool,
+    pub weather: u8,
+    pub weather_ticks: i32,
+    pub random_tick_speed: u8,
+    pub block_ticks: Vec<(i64, vanadite_world::BlockPos)>,
 }
 
 const LEVEL_KIND: [u8; 4] = *b"LEVL";
-const LEVEL_VERSION: u16 = 2;
+const LEVEL_VERSION: u16 = 4;
 const PLAYER_KIND: [u8; 4] = *b"PLYR";
-const PLAYER_VERSION: u16 = 2;
+const PLAYER_VERSION: u16 = 3;
+
+/// Player survival state added in record version 3.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SurvivalData {
+    pub health: f32,
+    pub food: i32,
+    pub saturation: f32,
+    pub exhaustion: f32,
+    pub food_timer: u32,
+    pub air: i32,
+    pub fire: i32,
+    pub fall_distance: f64,
+    pub experience: u32,
+}
+
+impl Default for SurvivalData {
+    fn default() -> Self {
+        Self {
+            health: 20.0,
+            food: 20,
+            saturation: 5.0,
+            exhaustion: 0.0,
+            food_timer: 0,
+            air: 300,
+            fire: 0,
+            fall_distance: 0.0,
+            experience: 0,
+        }
+    }
+}
+
+impl SurvivalData {
+    fn read(r: &mut FieldReader<'_>) -> Option<Self> {
+        let data = Self {
+            health: r.f32()?,
+            food: r.i32()?,
+            saturation: r.f32()?,
+            exhaustion: r.f32()?,
+            food_timer: r.i32()?.try_into().ok()?,
+            air: r.i32()?,
+            fire: r.i32()?,
+            fall_distance: r.f64()?,
+            experience: r.i32()?.try_into().ok()?,
+        };
+        ((0.0..=20.0).contains(&data.health)
+            && (0..=20).contains(&data.food)
+            && (0.0..=20.0).contains(&data.saturation)
+            && data.exhaustion.is_finite()
+            && data.exhaustion >= 0.0
+            && (-20..=300).contains(&data.air)
+            && data.fall_distance.is_finite()
+            && data.fall_distance >= 0.0)
+            .then_some(data)
+    }
+
+    fn write(&self, f: &mut Fields) {
+        f.f32(self.health)
+            .i32(self.food)
+            .f32(self.saturation)
+            .f32(self.exhaustion)
+            .i32(self.food_timer.min(i32::MAX as u32) as i32)
+            .i32(self.air)
+            .i32(self.fire)
+            .f64(self.fall_distance)
+            .i32(self.experience.min(i32::MAX as u32) as i32);
+    }
+}
 
 /// Per-player data stored in `players/<uuid>.vnd`.
 #[derive(Debug, Clone, PartialEq)]
@@ -100,6 +188,7 @@ pub struct PlayerData {
     pub selected_slot: u8,
     /// Inventory slots (menu numbering 0 to 45): slot, item name, count. Version 2.
     pub inventory: Vec<(u8, String, u8)>,
+    pub survival: SurvivalData,
 }
 
 /// An open VWF world directory. Holds the session lock for its lifetime.
@@ -126,7 +215,9 @@ impl VwfWorld {
             Err(std::fs::TryLockError::WouldBlock) => return Err(VwfError::Locked(root)),
             Err(std::fs::TryLockError::Error(e)) => return Err(VwfError::io(&lock_path, e)),
         }
-        Ok(Self { root, _lock: lock })
+        let world = Self { root, _lock: lock };
+        world.recover_checkpoint()?;
+        Ok(world)
     }
 
     pub fn root(&self) -> &Path {
@@ -152,6 +243,48 @@ impl VwfWorld {
                 data_version: r.i32()?,
                 day_time: if version >= 2 { r.i64()? } else { 0 },
                 daylight_cycle: if version >= 2 { r.u8()? != 0 } else { true },
+                keep_inventory: version >= 3 && r.u8()? != 0,
+                natural_regeneration: version < 3 || r.u8()? != 0,
+                advance_weather: version < 4 || r.u8()? != 0,
+                weather: if version >= 4 { r.u8()?.min(2) } else { 0 },
+                weather_ticks: if version >= 4 { r.i32()?.max(0) } else { 0 },
+                random_tick_speed: if version >= 4 { r.u8()? } else { 3 },
+                spawn_mobs: version < 4 || r.u8()? != 0,
+                mobs: if version >= 4 {
+                    let n = usize::try_from(r.i32()?).ok()?;
+                    if n > r.0.len() / 38 {
+                        return None;
+                    }
+                    (0..n)
+                        .map(|_| {
+                            Some(MobData {
+                                kind: r.str()?,
+                                pos: (r.f64()?, r.f64()?, r.f64()?),
+                                health: r.f32()?,
+                                age: r.i32()?,
+                                love: r.i32()?,
+                            })
+                        })
+                        .collect::<Option<_>>()?
+                } else {
+                    Vec::new()
+                },
+                block_ticks: if version >= 4 {
+                    let n = usize::try_from(r.i32()?).ok()?;
+                    if n > r.0.len() / 20 {
+                        return None;
+                    }
+                    (0..n)
+                        .map(|_| {
+                            Some((
+                                r.i64()?,
+                                vanadite_world::BlockPos::new(r.i32()?, r.i32()?, r.i32()?),
+                            ))
+                        })
+                        .collect::<Option<_>>()?
+                } else {
+                    Vec::new()
+                },
             })
         };
         parse().map(Some).ok_or(VwfError::Corrupt {
@@ -161,6 +294,14 @@ impl VwfWorld {
     }
 
     pub fn save_level(&self, level: &LevelData) -> Result<(), VwfError> {
+        write_record(
+            &self.root.join("level.vnd"),
+            LEVEL_KIND,
+            LEVEL_VERSION,
+            &Self::encode_level(level),
+        )
+    }
+    fn encode_level(level: &LevelData) -> Vec<u8> {
         let mut f = Fields::default();
         f.str(&level.name).i64(level.seed).str(&level.generator);
         f.i32(level.spawn.0)
@@ -169,13 +310,29 @@ impl VwfWorld {
             .i64(level.game_time)
             .i32(level.data_version)
             .i64(level.day_time)
-            .u8(u8::from(level.daylight_cycle));
-        write_record(
-            &self.root.join("level.vnd"),
-            LEVEL_KIND,
-            LEVEL_VERSION,
-            &f.0,
-        )
+            .u8(u8::from(level.daylight_cycle))
+            .u8(u8::from(level.keep_inventory))
+            .u8(u8::from(level.natural_regeneration))
+            .u8(u8::from(level.advance_weather))
+            .u8(level.weather)
+            .i32(level.weather_ticks)
+            .u8(level.random_tick_speed)
+            .u8(u8::from(level.spawn_mobs))
+            .i32(level.mobs.len() as i32);
+        for m in &level.mobs {
+            f.str(&m.kind)
+                .f64(m.pos.0)
+                .f64(m.pos.1)
+                .f64(m.pos.2)
+                .f32(m.health)
+                .i32(m.age)
+                .i32(m.love);
+        }
+        f.i32(level.block_ticks.len() as i32);
+        for (time, pos) in &level.block_ticks {
+            f.i64(*time).i32(pos.x).i32(pos.y).i32(pos.z);
+        }
+        f.0
     }
 
     fn player_path(&self, uuid: &str) -> PathBuf {
@@ -207,6 +364,11 @@ impl VwfWorld {
                 } else {
                     Vec::new()
                 },
+                survival: if version >= 3 {
+                    SurvivalData::read(&mut r)?
+                } else {
+                    SurvivalData::default()
+                },
             })
         };
         parse().map(Some).ok_or(VwfError::Corrupt {
@@ -216,6 +378,14 @@ impl VwfWorld {
     }
 
     pub fn save_player(&self, uuid: &str, p: &PlayerData) -> Result<(), VwfError> {
+        write_record(
+            &self.player_path(uuid),
+            PLAYER_KIND,
+            PLAYER_VERSION,
+            &Self::encode_player(p),
+        )
+    }
+    fn encode_player(p: &PlayerData) -> Vec<u8> {
         let mut f = Fields::default();
         f.str(&p.name)
             .str(&p.dimension)
@@ -230,7 +400,8 @@ impl VwfWorld {
         for (slot, item, count) in p.inventory.iter().take(u8::MAX as usize) {
             f.u8(*slot).str(item).u8(*count);
         }
-        write_record(&self.player_path(uuid), PLAYER_KIND, PLAYER_VERSION, &f.0)
+        p.survival.write(&mut f);
+        f.0
     }
 
     /// Hyphenated UUIDs and names of all saved players (unreadable records are skipped).
@@ -266,7 +437,7 @@ impl VwfWorld {
         Ok(VwfChunkStorage {
             dir,
             compression_level,
-            regions: Mutex::new(HashMap::new()),
+            regions: Arc::default(),
         })
     }
 }
@@ -279,11 +450,12 @@ type SharedRegion = Arc<Mutex<Option<RegionFile>>>;
 
 /// Chunk storage of one dimension. Region files are locked individually, so loads and saves in
 /// different regions proceed in parallel.
-#[derive(Debug)]
+type RegionMap = Arc<Mutex<HashMap<(i32, i32), SharedRegion>>>;
+#[derive(Debug, Clone)]
 pub struct VwfChunkStorage {
     dir: PathBuf,
     compression_level: Option<u32>,
-    regions: Mutex<HashMap<(i32, i32), SharedRegion>>,
+    regions: RegionMap,
 }
 
 impl VwfChunkStorage {
@@ -334,6 +506,10 @@ impl VwfChunkStorage {
             .par_iter()
             .map(|c| (c.pos, chunk_codec::encode_chunk(c, self.compression_level)))
             .collect();
+        self.save_encoded(encoded)
+    }
+    fn save_encoded(&self, encoded: Vec<(ChunkPos, Vec<u8>)>) -> Result<(), VwfError> {
+        use rayon::prelude::*;
         let mut by_region: HashMap<(i32, i32), Vec<IndexedBlob>> = HashMap::new();
         for (pos, blob) in encoded {
             by_region
@@ -399,6 +575,21 @@ mod tests {
             data_version: vanadite_data::WORLD_VERSION,
             day_time: 13000,
             daylight_cycle: false,
+            keep_inventory: true,
+            natural_regeneration: false,
+            spawn_mobs: false,
+            mobs: vec![MobData {
+                kind: "minecraft:cow".into(),
+                pos: (-2., 7., 6.),
+                health: 10.,
+                age: -44,
+                love: 0,
+            }],
+            advance_weather: false,
+            weather: 2,
+            weather_ticks: 12500,
+            random_tick_speed: 24,
+            block_ticks: vec![(500, vanadite_world::BlockPos::new(-16, 3, 7))],
         };
         world.save_level(&level).expect("save");
         assert_eq!(world.load_level().expect("load"), Some(level));
@@ -409,6 +600,17 @@ mod tests {
             rotation: (90.0, -12.5),
             game_mode: 1,
             selected_slot: 4,
+            survival: SurvivalData {
+                health: 6.5,
+                food: 11,
+                saturation: 1.0,
+                exhaustion: 3.75,
+                food_timer: 6,
+                air: 104,
+                fire: 87,
+                fall_distance: 7.875,
+                experience: 394,
+            },
             inventory: vec![
                 (36, "minecraft:stone".into(), 64),
                 (6, "minecraft:elytra".into(), 1),
@@ -416,7 +618,25 @@ mod tests {
         };
         let id = "069a79f4-44e9-4726-a5be-fca90e38aaf5";
         world.save_player(id, &player).expect("save");
-        assert_eq!(world.load_player(id).expect("load"), Some(player));
+        assert_eq!(world.load_player(id).expect("load"), Some(player.clone()));
+        let path = world.player_path(id);
+        let (_, mut bytes) = read_record(&path, PLAYER_KIND)
+            .expect("read")
+            .expect("data");
+        bytes.truncate(bytes.len() - 40);
+        write_record(&path, PLAYER_KIND, 2, &bytes).expect("write previous record");
+        assert_eq!(
+            world.load_player(id).expect("legacy"),
+            Some(PlayerData {
+                survival: SurvivalData::default(),
+                ..player
+            })
+        );
+        write_record(&path, PLAYER_KIND, 3, &bytes).expect("missing state");
+        assert!(matches!(
+            world.load_player(id),
+            Err(VwfError::Corrupt { .. })
+        ));
     }
 
     #[test]

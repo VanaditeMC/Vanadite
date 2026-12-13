@@ -22,7 +22,7 @@ use anyhow::{Context, bail};
 use vanadite_vwf::{LevelData, VwfWorld};
 use vanadite_world::region::RegionExecutor;
 use vanadite_world::{
-    ChunkPos, FlatGenerator, Geometry, OverworldGenerator, SaveScope, TerrainGenerator, World,
+    ChunkPos, ChunkStorage, FlatGenerator, Geometry, OverworldGenerator, TerrainGenerator, World,
     WorldGenerator,
 };
 
@@ -38,8 +38,9 @@ pub struct RunningServer {
     addr: SocketAddr,
     shared: Arc<Shared>,
     commands: mpsc::Sender<String>,
-    game: Option<JoinHandle<()>>,
+    game: Option<JoinHandle<std::io::Result<()>>>,
     world: Arc<World>,
+    world_dir: PathBuf,
     runtime: Option<tokio::runtime::Runtime>,
 }
 
@@ -80,6 +81,31 @@ impl RunningServer {
         let _ = self.commands.send("stop".into());
     }
 
+    // Never mix chunks from a failed tick with player data from the last checkpoint.
+    fn salvage_chunks(&self) -> anyhow::Result<()> {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let dir = self.world_dir.join(format!("recovery-{stamp}"));
+        let salvage = VwfWorld::open(&dir)?;
+        let dest = salvage
+            .dimension_storage(OVERWORLD, Some(self.shared.config.world.compression_level))?;
+        let entries = self.world.chunks().entries();
+        for group in entries.chunks(64) {
+            let chunks = group
+                .iter()
+                .map(|(_, e)| e.read().clone())
+                .collect::<Vec<_>>();
+            dest.save(&chunks)?;
+        }
+        tracing::info!(
+            "Saved {} recovery chunks separately at {}",
+            entries.len(),
+            dir.display()
+        );
+        Ok(())
+    }
+
     /// Waits for the game thread to finish. If it crashed, saves what can be saved.
     pub fn wait(mut self) -> anyhow::Result<()> {
         let result = self.game.take().map(JoinHandle::join);
@@ -92,13 +118,13 @@ impl RunningServer {
                 tracing::error!(
                     "The game thread crashed; attempting an emergency save of loaded chunks"
                 );
-                match self.world.save(SaveScope::All, |_| true) {
-                    Ok(stats) => tracing::info!("Emergency save wrote {} chunks", stats.saved),
-                    Err(e) => tracing::error!("Emergency save failed: {e}"),
+                if let Err(e) = self.salvage_chunks() {
+                    tracing::error!("Emergency save failed: {e}");
                 }
                 bail!("the server crashed; see the crash report")
             }
-            _ => Ok(()),
+            Some(Ok(saved)) => saved.context("world checkpoint failed during shutdown"),
+            None => Ok(()),
         }
     }
 }
@@ -170,6 +196,15 @@ pub fn start(config: Config, base_dir: &Path) -> anyhow::Result<RunningServer> {
                 data_version: vanadite_data::WORLD_VERSION,
                 day_time: 0,
                 daylight_cycle: true,
+                keep_inventory: false,
+                natural_regeneration: true,
+                mobs: Vec::new(),
+                spawn_mobs: true,
+                advance_weather: true,
+                weather: 0,
+                weather_ticks: 0,
+                random_tick_speed: 3,
+                block_ticks: Vec::new(),
             };
             vwf.save_level(&level)?;
             tracing::info!("Created a new world \"{}\" with seed {seed}", level.name);
@@ -183,7 +218,7 @@ pub fn start(config: Config, base_dir: &Path) -> anyhow::Result<RunningServer> {
         OVERWORLD,
         geometry,
         generator,
-        Box::new(storage),
+        Box::new(storage.clone()),
     ));
 
     let chunk_pool = Arc::new(
@@ -295,6 +330,7 @@ pub fn start(config: Config, base_dir: &Path) -> anyhow::Result<RunningServer> {
     };
 
     let game = Game::new(GameSetup {
+        storage,
         shared: shared.clone(),
         world: world.clone(),
         vwf,
@@ -321,6 +357,7 @@ pub fn start(config: Config, base_dir: &Path) -> anyhow::Result<RunningServer> {
         shared,
         commands: cmd_tx,
         game: Some(game_thread),
+        world_dir,
         world,
         runtime: Some(runtime),
     })

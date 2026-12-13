@@ -8,7 +8,7 @@ use vanadite_packets::configuration::ClientInformationData;
 use vanadite_packets::play as p;
 use vanadite_packets::{GameProfile, Packet, ids};
 use vanadite_protocol::nbt::Text;
-use vanadite_protocol::{ProtocolError, Reader};
+use vanadite_protocol::{Decode, ProtocolError, Reader};
 
 /// Outbound bytes a client may have queued before it is disconnected as too slow.
 pub const MAX_QUEUED_BYTES: usize = 64 << 20;
@@ -27,7 +27,7 @@ pub enum Inbound {
     CarriedItem(i16),
     CreativeSlot {
         slot: i16,
-        item: Option<(i32, i32)>,
+        item: p::ItemStack,
     },
     ChunkBatchReceived(f32),
     KeepAlive(i64),
@@ -43,13 +43,19 @@ pub enum Inbound {
     /// Main-hand arm swing.
     Punch,
     /// Use of the item in a hand (0 main, 1 off) without a target block.
-    UseItem(i32),
+    UseItem(p::UseItem),
+    PlaceRecipe(p::PlaceRecipe),
     /// F3+F4 game mode switcher; carries the game mode id.
     ChangeGameMode(i32),
     /// A click in a container window.
     Click(p::ContainerClick),
     /// The player closed a container window.
     CloseContainer(i32),
+    /// Attack on the entity with this id.
+    Attack(i32),
+    Interact(p::Interact),
+    /// Client command (respawn).
+    ClientCommand(i32),
     Loaded,
     /// The connection ended; carries a reason for the log.
     Closed(String),
@@ -105,7 +111,20 @@ pub fn decode_play(payload: &[u8]) -> Result<Option<Inbound>, ProtocolError> {
             let s = p::SetCreativeModeSlot::from_body(body)?;
             Inbound::CreativeSlot {
                 slot: s.slot,
-                item: s.item_id()?,
+                item: match p::ItemStack::decode(&mut Reader::new(&s.item.0)) {
+                    Ok(stack) => stack,
+                    Err(_) => {
+                        // Creative mode also sends components we do not support yet.
+                        let Some((count, item)) = s.item_id()? else {
+                            return Ok(None);
+                        };
+                        p::ItemStack {
+                            count,
+                            item,
+                            ..p::ItemStack::EMPTY
+                        }
+                    }
+                },
             }
         }
         sb::CHUNK_BATCH_RECEIVED => {
@@ -129,9 +148,13 @@ pub fn decode_play(payload: &[u8]) -> Result<Option<Inbound>, ProtocolError> {
             p::ServerboundPlayerAbilities::from_body(body)?.flags & p::abilities::FLYING != 0,
         ),
         sb::PUNCH => Inbound::Punch,
-        sb::USE_ITEM => Inbound::UseItem(p::UseItem::from_body(body)?.hand.0),
+        sb::USE_ITEM => Inbound::UseItem(p::UseItem::from_body(body)?),
+        sb::PLACE_RECIPE => Inbound::PlaceRecipe(p::PlaceRecipe::from_body(body)?),
         sb::CHANGE_GAME_MODE => Inbound::ChangeGameMode(p::ChangeGameMode::from_body(body)?.mode.0),
         sb::PLAYER_LOADED => Inbound::Loaded,
+        sb::INTERACT => Inbound::Interact(p::Interact::from_body(body)?),
+        sb::ATTACK => Inbound::Attack(p::Attack::from_body(body)?.entity_id.0),
+        sb::CLIENT_COMMAND => Inbound::ClientCommand(p::ClientCommand::from_body(body)?.action.0),
         sb::CONTAINER_CLICK => Inbound::Click(p::ContainerClick::from_body(body)?),
         sb::CONTAINER_CLOSE => Inbound::CloseContainer(
             p::ServerboundContainerClose::from_body(body)?

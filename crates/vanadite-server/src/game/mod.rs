@@ -6,15 +6,22 @@ mod command_tree;
 mod commands;
 mod crafting;
 mod entities;
+mod equipment;
+mod experience;
+mod farming;
 pub mod io;
 mod items;
 mod loot;
 mod menu;
 pub mod metrics;
+mod mobs;
 mod physics;
 pub mod player;
 pub mod plugins;
+mod scheduled;
 mod storage;
+mod vitals;
+mod weather;
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -28,7 +35,7 @@ use vanadite_protocol::nbt::Text;
 use vanadite_protocol::{Position, VarInt};
 use vanadite_vwf::{LevelData, PlayerData, VwfWorld};
 use vanadite_world::region::{RegionConfig, RegionExecutor, plan_regions};
-use vanadite_world::{BlockPos, ChunkPos, SaveScope, World};
+use vanadite_world::{BlockPos, ChunkPos, World};
 
 use crate::config::GameMode;
 use crate::shared::Shared;
@@ -48,6 +55,7 @@ pub struct GameSetup {
     pub shared: Arc<Shared>,
     pub world: Arc<World>,
     pub vwf: Arc<VwfWorld>,
+    pub storage: vanadite_vwf::VwfChunkStorage,
     pub level: LevelData,
     pub joins: mpsc::Receiver<NewPlayer>,
     pub commands: mpsc::Receiver<String>,
@@ -74,7 +82,10 @@ pub struct Game {
     failed: HashSet<ChunkPos>,
     players: Vec<Player>,
     next_entity_id: i32,
+    scheduled: scheduled::Scheduled,
+    mobs: Vec<mobs::Mob>,
     items: Vec<items::ItemEntity>,
+    orbs: Vec<experience::Orb>,
     containers: std::collections::HashMap<BlockPos, menu::Container>,
     item_entity_type: i32,
     rng: loot::Rng,
@@ -95,6 +106,7 @@ pub struct Game {
     plugins: Option<vanadite_plugins::PluginHost>,
     last_autosave: Instant,
     last_unload: Instant,
+    save_requested: bool,
     stop: bool,
 }
 
@@ -109,9 +121,9 @@ impl std::fmt::Debug for Game {
 impl Game {
     pub fn new(setup: GameSetup) -> std::io::Result<Self> {
         let (chunk_tx, chunk_rx) = mpsc::channel();
-        let storage = StorageThread::start(setup.world.clone(), setup.vwf.clone())?;
+        let storage = StorageThread::start(setup.world.clone(), setup.vwf.clone(), setup.storage)?;
         let now = Instant::now();
-        Ok(Self {
+        let mut game = Self {
             dimension_type: vanadite_data::synchronized_registry_id(
                 "minecraft:dimension_type",
                 OVERWORLD,
@@ -144,7 +156,10 @@ impl Game {
             failed: HashSet::new(),
             players: Vec::new(),
             next_entity_id: 1,
+            scheduled: scheduled::Scheduled::default(),
+            mobs: Vec::new(),
             items: Vec::new(),
+            orbs: Vec::new(),
             containers: std::collections::HashMap::new(),
             item_entity_type: vanadite_data::static_registry_id(
                 "minecraft:entity_type",
@@ -163,12 +178,24 @@ impl Game {
             spiral: player::spiral(32),
             last_autosave: now,
             last_unload: now,
+            save_requested: false,
             stop: false,
-        })
+        };
+        game.restore_drops()?;
+        for saved in std::mem::take(&mut game.level.mobs) {
+            game.restore_mob(saved)?;
+        }
+        for (tick, pos) in std::mem::take(&mut game.level.block_ticks) {
+            game.scheduled.push(tick, pos);
+        }
+        Ok(game)
     }
 
     /// Runs until a stop command; then saves everything.
-    pub fn run(mut self) {
+    pub fn run(mut self) -> std::io::Result<()> {
+        for (chunk, _) in self.world.chunks().entries() {
+            self.resume_containers(chunk);
+        }
         let mut next = Instant::now();
         while !self.stop {
             let start = Instant::now();
@@ -188,11 +215,12 @@ impl Game {
                 next = now;
             }
         }
-        self.shutdown();
+        self.shutdown()
     }
 
     fn tick(&mut self, now: Instant) {
         self.level.game_time += 1;
+        self.tick_weather();
         if self.level.daylight_cycle {
             self.level.day_time += 1;
         }
@@ -208,19 +236,34 @@ impl Game {
         self.collect_chunk_results();
         self.plugins_tick();
         self.tick_regions(now);
+        self.tick_hoppers();
         self.tick_items();
         self.tick_furnaces();
+        self.tick_crops();
+        self.tick_scheduled();
+        self.tick_experience();
+        self.sync_lighting();
         self.remove_disconnected();
 
         if now.duration_since(self.last_autosave)
             >= Duration::from_secs(self.shared.config.world.autosave_interval_seconds)
         {
-            self.last_autosave = now;
-            self.last_unload = now;
-            self.save(SaveScope::All);
+            self.save_requested = true;
         } else if now.duration_since(self.last_unload) >= UNLOAD_INTERVAL {
             self.last_unload = now;
-            self.save(SaveScope::Unloading);
+            let keep = self.keep_set();
+            self.save_requested |= self
+                .world
+                .chunks()
+                .entries()
+                .iter()
+                .any(|(pos, _)| !keep.contains(pos));
+        }
+        if self.save_requested && !self.storage.busy() {
+            self.last_autosave = now;
+            self.last_unload = now;
+            self.save_requested = false;
+            self.save();
         }
     }
 
@@ -247,6 +290,8 @@ impl Game {
             item_blocks: &self.item_blocks,
             spiral: &self.spiral,
             elytra: self.elytra,
+            difficulty: self.shared.config.server.difficulty,
+            natural_regeneration: self.level.natural_regeneration,
         };
         let (outboxes, durations) = self.executor.run_mut(&mut groups, |group| {
             let mut out = Outbox::default();
@@ -262,8 +307,23 @@ impl Game {
             total: durations.iter().sum(),
         };
         self.players = groups.into_iter().flatten().collect();
-        for out in outboxes {
+        let mut attacks = Vec::new();
+        let mut respawns = Vec::new();
+        for mut out in outboxes {
+            attacks.append(&mut out.attacks);
+            respawns.append(&mut out.respawns);
             self.apply(out);
+        }
+        self.validate_open_menus();
+        for (attacker, target) in attacks {
+            if !self.hit_mob(attacker, target) {
+                self.attack(attacker, target);
+            }
+        }
+        self.tick_mobs();
+        self.process_vitals();
+        for id in respawns {
+            self.respawn(id);
         }
         self.sync_entities();
     }
@@ -271,6 +331,7 @@ impl Game {
     /// Applies one region's cross-region effects. Runs sequentially in region order.
     fn apply(&mut self, out: Outbox) {
         for (pos, state) in out.block_changes {
+            self.schedule_near(pos);
             let payload = p::BlockUpdate {
                 pos: Position::new(pos.x, pos.y, pos.z),
                 state: VarInt(state.0 as i32),
@@ -299,14 +360,36 @@ impl Game {
                 self.throw_item(i, item, count);
             }
         }
-        for (entity_id, kind, pos) in out.open_menus {
-            self.open_menu(entity_id, kind, pos);
+        for (entity_id, action) in out.windows {
+            use player::WindowAction;
+            if !self
+                .players
+                .iter()
+                .any(|p| p.entity_id == entity_id && !p.is_dead())
+            {
+                continue;
+            }
+            match action {
+                WindowAction::Open(kind, pos) => self.open_menu(entity_id, kind, pos),
+                WindowAction::Click(click) => self.container_click(entity_id, &click),
+                WindowAction::Close(id) => self.menu_closed(entity_id, id),
+                WindowAction::Recipe(r) => {
+                    if !self.place_recipe(entity_id, r.container_id.0, r.recipe.0, r.max_items)
+                        && let Some(pl) = self.players.iter().find(|p| {
+                            p.entity_id == entity_id
+                                && p.menu.as_ref().map_or(0, |m| i32::from(m.id))
+                                    == r.container_id.0
+                        })
+                        && let Some(payload) =
+                            crafting::display::ghost(r.container_id.0, r.recipe.0)
+                    {
+                        pl.sink.send_payload(payload);
+                    }
+                }
+            }
         }
-        for (entity_id, click) in &out.clicks {
-            self.container_click(*entity_id, click);
-        }
-        for (entity_id, id) in out.closed_menus {
-            self.menu_closed(entity_id, id);
+        for (player, target, hand) in out.interactions {
+            self.feed_mob(player, target, hand);
         }
         for (entity_id, message) in out.chat {
             self.chat(entity_id, message);
@@ -350,7 +433,7 @@ impl Game {
             match result {
                 Ok(()) => {
                     any = true;
-                    self.resume_furnaces(pos);
+                    self.resume_containers(pos);
                 }
                 Err(e) => {
                     tracing::error!(
@@ -390,6 +473,19 @@ impl Game {
         }
     }
 
+    fn spawn_info(&self, game_mode: GameMode) -> p::SpawnInfo {
+        p::SpawnInfo {
+            dimension_type: VarInt(self.dimension_type),
+            dimension: OVERWORLD.into(),
+            game_mode: VarInt(i32::from(game_mode.id())),
+            previous_game_mode: VarInt(0),
+            is_flat: self.level.generator == "flat",
+            death_location: None,
+            portal_cooldown: VarInt(0),
+            sea_level: VarInt(self.world.geometry.sea_level),
+        }
+    }
+
     fn join(&mut self, np: NewPlayer, now: Instant) {
         if self.stop || np.sink.is_closed() {
             return;
@@ -404,8 +500,17 @@ impl Game {
             self.remove_disconnected();
         }
         let uuid = np.profile.id.to_hyphenated();
-        let saved = match self.vwf.load_player(&uuid) {
-            Ok(s) => s.filter(|d| d.dimension == OVERWORLD),
+        let saved = match self
+            .storage
+            .pending_player(&uuid)
+            .map_or_else(|| self.vwf.load_player(&uuid), |d| Ok(Some(d)))
+        {
+            Ok(Some(d)) if d.dimension != OVERWORLD => {
+                np.sink
+                    .disconnect(Text::plain("The saved dimension is unavailable."));
+                return;
+            }
+            Ok(s) => s,
             Err(e) => {
                 tracing::error!(
                     "could not read player data of {} ({uuid}): {e}",
@@ -445,7 +550,14 @@ impl Game {
         player.selected_slot = slot.min(8);
         player.address = np.address;
         if let Some(d) = &saved {
-            player.restore_inventory(&d.inventory);
+            if !player.restore_inventory(&d.inventory) {
+                tracing::error!("refusing to overwrite an unreadable inventory for {uuid}");
+                player.kick(Text::plain(
+                    "Your inventory could not be loaded. Please contact the server operator.",
+                ));
+                return;
+            }
+            player.return_restored_items();
         }
         if let Some(info) = &np.info {
             player.set_client_options(info);
@@ -462,20 +574,22 @@ impl Game {
             reduced_debug_info: false,
             show_death_screen: true,
             limited_crafting: false,
-            spawn: p::SpawnInfo {
-                dimension_type: VarInt(self.dimension_type),
-                dimension: OVERWORLD.into(),
-                game_mode: VarInt(i32::from(game_mode.id())),
-                previous_game_mode: VarInt(0),
-                is_flat: self.level.generator == "flat",
-                death_location: None,
-                portal_cooldown: VarInt(0),
-                sea_level: VarInt(self.world.geometry.sea_level),
-            },
+            spawn: self.spawn_info(game_mode),
             online_mode: cfg.online_mode,
             enforces_secure_chat: false,
         });
+        player.send(&p::ChangeDifficulty {
+            difficulty: VarInt(i32::from(cfg.difficulty.id())),
+            locked: false,
+        });
         player.send(&player.abilities_packet());
+        self.send_weather(&mut player);
+        player.send(&p::SetHeldSlot {
+            slot: VarInt(i32::from(player.selected_slot)),
+        });
+        if !player.sink.send_payload(crafting::display::recipe_book()) {
+            return;
+        }
         player.send_inventory();
         player.send(&p::SetDefaultSpawnPosition {
             dimension: OVERWORLD.into(),
@@ -495,6 +609,30 @@ impl Game {
             entries: vec![Self::info_entry(&player)],
         });
         player.teleport(pos, rot);
+        if let Some(d) = &saved {
+            let s = &d.survival;
+            player.health = s.health;
+            player.experience = s.experience;
+            player.vitals.food = s.food;
+            player.vitals.saturation = s.saturation;
+            player.vitals.exhaustion = s.exhaustion;
+            player.vitals.food_timer = s.food_timer;
+            player.vitals.air = s.air;
+            player.vitals.fire = s.fire;
+            player.vitals.fall_distance = s.fall_distance;
+        }
+        player.resend_vitals();
+        player.send_experience();
+        if player.is_dead() {
+            player.send(&p::PlayerCombatKill {
+                player_id: VarInt(entity_id),
+                message: Text::translated_with(
+                    "death.attack.generic",
+                    vec![Text::plain(player.profile.name.clone())],
+                )
+                .into(),
+            });
+        }
         player.send(&p::GameEvent {
             event: p::game_event::LEVEL_CHUNKS_LOAD_START,
             value: 0.0,
@@ -550,6 +688,17 @@ impl Game {
                 game_mode: p.game_mode.id(),
                 selected_slot: p.selected_slot,
                 inventory: p.saved_inventory(),
+                survival: vanadite_vwf::SurvivalData {
+                    health: p.health,
+                    food: p.vitals.food,
+                    saturation: p.vitals.saturation,
+                    exhaustion: p.vitals.exhaustion,
+                    food_timer: p.vitals.food_timer,
+                    air: p.vitals.air,
+                    fire: p.vitals.fire,
+                    fall_distance: p.vitals.fall_distance,
+                    experience: p.experience,
+                },
             },
         )
     }
@@ -575,7 +724,8 @@ impl Game {
             );
             data.push(Self::player_data(p));
         }
-        self.storage.save_players(data);
+        self.storage.stage_players(data);
+        self.save_requested = true;
         self.despawn_for_all(&gone.iter().map(|p| p.entity_id).collect());
         let ids = gone.iter().map(|p| p.profile.id).collect();
         self.broadcast(&p::PlayerInfoRemove { players: ids });
@@ -612,32 +762,37 @@ impl Game {
         keep
     }
 
-    fn save(&mut self, scope: SaveScope) {
-        if scope == SaveScope::All {
-            self.storage
-                .save_players(self.players.iter().map(Self::player_data).collect());
-        }
-        let keep = self.keep_set();
-        if !self
+    fn save(&mut self) {
+        let mut level = self.level.clone();
+        level.block_ticks = self.scheduled.snapshot();
+        level.mobs = self.saved_mobs();
+        self.storage
+            .stage_players(self.players.iter().map(Self::player_data));
+        if let Err(e) = self
             .storage
-            .save_world(scope, Some(keep), self.level.clone())
+            .save_world(Some(self.keep_set()), level, self.saved_drops())
         {
-            tracing::debug!("previous save still running; skipping this pass");
+            tracing::error!("Cannot queue world checkpoint: {e}");
+            self.stop = true;
         }
     }
 
-    fn shutdown(mut self) {
+    fn shutdown(mut self) -> std::io::Result<()> {
         tracing::info!("Stopping server: disconnecting players and saving the world");
         self.plugins_shutdown();
         for p in &mut self.players {
             p.kick(Text::plain("Server closed"));
         }
         self.storage
-            .save_players(self.players.iter().map(Self::player_data).collect());
+            .stage_players(self.players.iter().map(Self::player_data));
         self.players.clear();
         self.update_online();
         let start = Instant::now();
-        self.storage.finish(self.level.clone());
+        let drops = self.saved_drops();
+        self.level.block_ticks = self.scheduled.snapshot();
+        self.level.mobs = self.saved_mobs();
+        self.storage.finish(self.level, drops)?;
         tracing::info!("World saved in {} ms", start.elapsed().as_millis());
+        Ok(())
     }
 }

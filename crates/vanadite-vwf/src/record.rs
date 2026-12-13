@@ -18,6 +18,12 @@ pub fn write_record(
     version: u16,
     payload: &[u8],
 ) -> Result<(), VwfError> {
+    if payload.len() > u32::MAX as usize {
+        return Err(VwfError::io(
+            path,
+            std::io::Error::other("VWF record too large"),
+        ));
+    }
     let mut buf = Vec::with_capacity(payload.len() + 24);
     buf.extend_from_slice(&MAGIC);
     buf.extend_from_slice(&kind);

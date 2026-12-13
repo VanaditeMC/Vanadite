@@ -19,6 +19,7 @@ type Shard = RwLock<HashMap<ChunkPos, Arc<ChunkEntry>>>;
 #[derive(Debug)]
 pub struct ChunkEntry {
     chunk: RwLock<Chunk>,
+    pub(crate) lighting: RwLock<crate::light::LightCache>,
     dirty: AtomicBool,
     /// Incremented on every modification; used for consistent snapshots while saving.
     version: AtomicU64,
@@ -27,6 +28,7 @@ pub struct ChunkEntry {
 impl ChunkEntry {
     pub fn new(chunk: Chunk, dirty: bool) -> Self {
         Self {
+            lighting: RwLock::new(crate::light::LightCache::new(&chunk)),
             chunk: RwLock::new(chunk),
             dirty: AtomicBool::new(dirty),
             version: AtomicU64::new(0),
@@ -39,9 +41,25 @@ impl ChunkEntry {
 
     /// Write access; marks the chunk dirty.
     pub fn write(&self) -> RwLockWriteGuard<'_, Chunk> {
+        let chunk = self.chunk.write();
+        self.mark_changed();
+        chunk
+    }
+
+    /// Compare and edit under the same lock. A failed comparison or a no-op
+    /// must not force another save of the entire column.
+    pub(crate) fn update<R>(&self, edit: impl FnOnce(&mut Chunk) -> (R, bool)) -> R {
+        let mut chunk = self.chunk.write();
+        let (result, changed) = edit(&mut chunk);
+        if changed {
+            self.mark_changed();
+        }
+        result
+    }
+
+    fn mark_changed(&self) {
         self.dirty.store(true, Ordering::Release);
         self.version.fetch_add(1, Ordering::AcqRel);
-        self.chunk.write()
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -54,6 +72,9 @@ impl ChunkEntry {
 
     /// Clears the dirty flag if nothing changed since `version` was observed.
     pub fn mark_saved(&self, version: u64) {
+        // Exclude writers between the version check and clearing dirty. The
+        // corresponding version bump happens while holding the write lock.
+        let _guard = self.read();
         if self.version.load(Ordering::Acquire) == version {
             self.dirty.store(false, Ordering::Release);
         }
@@ -186,5 +207,30 @@ mod tests {
         );
         e.mark_saved(e.version());
         assert!(!e.is_dirty());
+    }
+
+    #[test]
+    fn waiting_writer_cannot_publish_its_version_before_the_edit() {
+        let e = ChunkEntry::new(Chunk::empty(ChunkPos::default(), -64, 384, 0), true);
+        std::thread::scope(|s| {
+            let snapshot = e.read();
+            let v = e.version();
+            let writer = s.spawn(|| {
+                e.write()
+                    .set_block(0, 0, 0, default_state("minecraft:stone"));
+            });
+            // The snapshot is consistent for the entire read guard.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while e.chunk.try_read().is_some() {
+                assert!(std::time::Instant::now() < deadline, "writer never queued");
+                std::thread::yield_now();
+            }
+            assert_eq!(v, e.version());
+            assert_eq!(snapshot.block(0, 0, 0), vanadite_data::BlockState::AIR);
+            drop(snapshot);
+            writer.join().expect("writer");
+            e.mark_saved(v);
+            assert!(e.is_dirty());
+        });
     }
 }

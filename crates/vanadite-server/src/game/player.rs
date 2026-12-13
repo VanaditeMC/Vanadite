@@ -13,6 +13,8 @@ use vanadite_world::{BlockPos, ChunkPos, World};
 
 use super::blocks;
 use super::chunk_packets::chunk_payload;
+use super::crafting::Stack;
+pub use super::equipment::Item;
 use super::io::{Inbound, PlayerSink};
 use crate::config::GameMode;
 
@@ -39,6 +41,8 @@ pub struct TickCtx<'a> {
     pub spiral: &'a [(i32, i32)],
     /// Item id of the elytra, the only item that allows gliding.
     pub elytra: Option<i32>,
+    pub difficulty: crate::config::Difficulty,
+    pub natural_regeneration: bool,
 }
 
 /// Effects of a region's tick that touch other regions or global state. Applied sequentially
@@ -54,14 +58,22 @@ pub struct Outbox {
     pub chunk_requests: Vec<ChunkPos>,
     /// Game mode switches requested with F3+F4: (entity id, game mode).
     pub game_mode_requests: Vec<(i32, GameMode)>,
-    /// Containers and workstations players opened: (entity id, kind, position).
-    pub open_menus: Vec<(i32, &'static str, BlockPos)>,
-    /// Items thrown by players: (entity id, item, count).
-    pub thrown: Vec<(i32, i32, i32)>,
-    /// Container clicks, handled on the game thread because containers can be shared.
-    pub clicks: Vec<(i32, p::ContainerClick)>,
-    /// Closed container windows: (entity id, container id).
-    pub closed_menus: Vec<(i32, i32)>,
+    pub windows: Vec<(i32, WindowAction)>,
+    pub thrown: Vec<(i32, Item, i32)>,
+    pub attacks: Vec<(i32, i32)>,
+    pub interactions: Vec<(i32, i32, i32)>,
+    /// Dead players asking to respawn.
+    pub respawns: Vec<i32>,
+}
+
+/// Preserve wire order for operations on shared menus, including closing and reopening
+/// a different window in the same tick.
+#[derive(Debug)]
+pub enum WindowAction {
+    Open(&'static str, BlockPos),
+    Click(p::ContainerClick),
+    Close(i32),
+    Recipe(p::PlaceRecipe),
 }
 
 /// A block a player changed this tick.
@@ -74,7 +86,9 @@ pub struct PlayerBlock {
     /// Further blocks changed with it (the other half of a door or bed): (pos, old, new).
     pub also: Vec<(BlockPos, BlockState, BlockState)>,
     /// Set when the block drops items (survival): the item used to break it.
-    pub drops: Option<Option<i32>>,
+    pub drops: Option<Option<Item>>,
+    /// The inventory change associated with placing this block, for plugin vetoes.
+    pub spent: Option<(usize, Item)>,
 }
 
 #[derive(Debug)]
@@ -106,8 +120,12 @@ pub struct Player {
     unacked_batches: u32,
     keep_alive: KeepAlive,
     pub latency_ms: i32,
-    /// Creative inventory as reported by the client: (item id, count) per slot.
-    pub inventory: [Option<(i32, i32)>; 46],
+    pub inventory: [Option<Stack>; 46],
+    pub ender_chest: [Option<Stack>; 27],
+    pub experience: u32,
+    pub xp_cooldown: u8,
+    pub(super) wear_rng: super::loot::Rng,
+    glide_ticks: u32,
     pub selected_slot: u8,
     /// Set when the player must be removed, with the reason.
     pub removed: Option<String>,
@@ -120,9 +138,9 @@ pub struct Player {
     /// Health points (20 is full).
     pub health: f32,
     /// Block being mined in survival: position, start and progress per tick.
-    pub digging: Option<(BlockPos, Instant, f32)>,
+    pub digging: Option<(BlockPos, Instant, f32, BlockState, Option<Item>)>,
     /// The item held by the mouse in an open window.
-    pub cursor: Option<(i32, i32)>,
+    pub cursor: Option<Stack>,
     /// Window state id, incremented on every change sent to the client.
     pub state_id: i32,
     /// The open container window, if any besides the inventory.
@@ -132,6 +150,12 @@ pub struct Player {
     menu_counter: u8,
     /// Entity ids of the other players this client currently has spawned.
     pub tracked: HashSet<i32>,
+    /// Survival state: food, air, fire, falling, eating.
+    pub vitals: super::vitals::Vitals,
+    /// Name of the last player who hit this one (for death messages).
+    pub last_attacker_name: String,
+    /// Items that did not fit into the inventory and must be dropped: (item, count).
+    pub pending_drops: Vec<Stack>,
 }
 
 /// The synchronized appearance of a player entity and what changed since the last sync.
@@ -150,6 +174,10 @@ pub struct Look {
     pub swing: bool,
     /// Position and rotation last sent to trackers.
     pub synced: ((f64, f64, f64), (f32, f32), bool),
+    /// Using an item (0x01) with the off hand (0x02).
+    pub living_flags: u8,
+    /// Remaining air.
+    pub air: i32,
 }
 
 impl Look {
@@ -161,6 +189,8 @@ impl Look {
             .var_int(data::POSE_INDEX, data::POSE, self.pose)
             .var_int(data::MAIN_HAND, data::HUMANOID_ARM, self.main_hand)
             .byte(data::SKIN_PARTS, self.skin_parts)
+            .byte(data::LIVING_FLAGS, self.living_flags)
+            .var_int(data::AIR, data::INT, self.air)
     }
 }
 
@@ -201,6 +231,17 @@ impl Player {
             },
             latency_ms: 0,
             inventory: [None; 46],
+            ender_chest: [None; 27],
+            experience: 0,
+            xp_cooldown: 0,
+            wear_rng: super::loot::Rng::new(
+                entity_id as u64
+                    ^ std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_nanos() as u64,
+            ),
+            glide_ticks: 0,
             selected_slot: 0,
             removed: None,
             op_level: 0,
@@ -215,8 +256,13 @@ impl Player {
                 equipment_dirty: true,
                 swing: false,
                 synced: (pos, rot, false),
+                living_flags: 0,
+                air: super::vitals::MAX_AIR,
             },
             tracked: HashSet::new(),
+            vitals: super::vitals::Vitals::default(),
+            last_attacker_name: String::new(),
+            pending_drops: Vec::new(),
             health: 20.0,
             digging: None,
             cursor: None,
@@ -243,50 +289,48 @@ impl Player {
 
     /// The inventory for saving, with item names instead of version-specific ids.
     pub fn saved_inventory(&self) -> Vec<(u8, String, u8)> {
-        let names = vanadite_data::static_registry("minecraft:item").unwrap_or(&[]);
         self.inventory
             .iter()
             .enumerate()
             .filter_map(|(slot, s)| {
                 let (item, count) = (*s)?;
-                let name = names.get(usize::try_from(item).ok()?)?;
-                Some((slot as u8, (*name).to_string(), count.clamp(1, 99) as u8))
+                Some((slot as u8, item.saved_name()?, count.clamp(1, 99) as u8))
             })
+            .chain(self.saved_menu_items())
             .collect()
     }
 
-    /// Restores a saved inventory; unknown item names are dropped with a warning.
-    pub fn restore_inventory(&mut self, saved: &[(u8, String, u8)]) {
+    /// Reject records we cannot restore instead of overwriting them on the next save.
+    pub fn restore_inventory(&mut self, saved: &[(u8, String, u8)]) -> bool {
+        let mut seen = [false; 83];
         for (slot, name, count) in saved {
-            match vanadite_data::static_registry_id("minecraft:item", name) {
-                Some(id) if (*slot as usize) < self.inventory.len() => {
-                    self.inventory[*slot as usize] = Some((id as i32, i32::from(*count)));
-                }
-                _ => {
-                    tracing::warn!(player = %self.profile.name, "dropped unknown saved item {name} in slot {slot}")
-                }
+            let Some(item) = Item::from_saved_name(name) else {
+                return false;
+            };
+            let n = i32::from(*count);
+            if n == 0
+                || *slot == 0
+                || *slot >= 83
+                || std::mem::replace(&mut seen[usize::from(*slot)], true)
+            {
+                return false;
+            }
+            match *slot {
+                5..=45 => self.inventory[usize::from(*slot)] = Some((item, n)),
+                _ => self.restore_menu_item(*slot, item, n),
             }
         }
+        true
     }
 
-    /// Sends every non-empty inventory slot to the client.
+    /// Include empty slots so a death, rollback or world change cannot leave ghost items.
     pub fn send_inventory(&mut self) {
-        for slot in 0..self.inventory.len() {
-            let Some((item, count)) = self.inventory[slot] else {
-                continue;
-            };
-            if let Some(index) = inventory_index(slot) {
-                self.send(&p::SetPlayerInventory {
-                    slot: VarInt(index),
-                    item: p::ItemStack { item, count },
-                });
-            }
-        }
+        self.send_slots(&(5..=45).collect::<Vec<_>>());
     }
 
     /// Adds items like the reference: first onto matching stacks, then into empty slots
     /// (hotbar before the main inventory). Returns how many did not fit.
-    pub fn give(&mut self, item: i32, count: i32, max_stack: i32) -> i32 {
+    pub fn give(&mut self, item: Item, count: i32, max_stack: i32) -> i32 {
         let order: Vec<usize> = (36..=44).chain(9..=35).collect();
         let mut left = count;
         let mut changed = Vec::new();
@@ -325,7 +369,7 @@ impl Player {
         let mut changed = Vec::new();
         for slot in 5..self.inventory.len() {
             if let Some((id, n)) = self.inventory[slot]
-                && filter.is_none_or(|f| f == id)
+                && filter.is_none_or(|f| f == id.id)
             {
                 self.inventory[slot] = None;
                 removed += n;
@@ -336,12 +380,11 @@ impl Player {
         removed
     }
 
-    fn send_slots(&mut self, slots: &[usize]) {
+    pub(super) fn send_slots(&mut self, slots: &[usize]) {
         for &slot in slots {
             if let Some(index) = inventory_index(slot) {
-                let item = self.inventory[slot].map_or(p::ItemStack::EMPTY, |(item, count)| {
-                    p::ItemStack { item, count }
-                });
+                let item = self.inventory[slot]
+                    .map_or(p::ItemStack::EMPTY, |(item, count)| item.stack(count));
                 self.send(&p::SetPlayerInventory {
                     slot: VarInt(index),
                     item,
@@ -357,10 +400,7 @@ impl Player {
     pub fn equipment(&self) -> Vec<(u8, p::ItemStack)> {
         use p::equipment::*;
         let stack = |slot: usize| {
-            self.inventory[slot].map_or(p::ItemStack::EMPTY, |(item, count)| p::ItemStack {
-                item,
-                count,
-            })
+            self.inventory[slot].map_or(p::ItemStack::EMPTY, |(item, count)| item.stack(count))
         };
         vec![
             (MAINHAND, stack(36 + self.selected_slot as usize)),
@@ -398,6 +438,9 @@ impl Player {
         let id = self.next_teleport_id;
         self.next_teleport_id = self.next_teleport_id.wrapping_add(1).max(1);
         self.pending_teleport = Some(id);
+        self.vitals.fall_distance = 0.0;
+        self.digging = None;
+        self.on_ground = false;
         self.pos = pos;
         self.rot = rot;
         self.send(&p::PlayerPosition {
@@ -441,6 +484,9 @@ impl Player {
 
     /// Switches the game mode and tells the client.
     pub fn set_game_mode(&mut self, mode: GameMode) {
+        self.stop_using();
+        self.digging = None;
+        self.vitals.fall_distance = 0.0;
         self.game_mode = mode;
         self.flying = match mode {
             GameMode::Spectator => true,
@@ -457,6 +503,7 @@ impl Player {
 
     /// Everything done for this player in one tick, on a region worker.
     pub fn tick(&mut self, ctx: &TickCtx<'_>, out: &mut Outbox) {
+        let before = out.player_blocks.len();
         for _ in 0..MAX_PACKETS_PER_TICK {
             match self.inbound.try_recv() {
                 Ok(packet) => self.handle(packet, ctx, out),
@@ -469,8 +516,14 @@ impl Player {
             if self.removed.is_some() {
                 return;
             }
+            // Commit a block transaction before the next packet can move its tool or bucket.
+            if out.player_blocks.len() != before {
+                break;
+            }
         }
+        self.xp_cooldown = self.xp_cooldown.saturating_sub(1);
         self.update_pose(ctx);
+        self.tick_vitals(ctx);
         self.keep_alive(ctx.now);
         self.stream_chunks(ctx, out);
     }
@@ -493,6 +546,21 @@ impl Player {
     }
 
     fn handle(&mut self, packet: Inbound, ctx: &TickCtx<'_>, out: &mut Outbox) {
+        if self.is_dead()
+            && !matches!(
+                &packet,
+                Inbound::AcceptTeleport(_)
+                    | Inbound::ChunkBatchReceived(_)
+                    | Inbound::KeepAlive(_)
+                    | Inbound::Chat(_)
+                    | Inbound::ClientInformation(_)
+                    | Inbound::ClientCommand(_)
+                    | Inbound::Loaded
+                    | Inbound::Closed(_)
+            )
+        {
+            return;
+        }
         match packet {
             Inbound::AcceptTeleport(id) => {
                 if self.pending_teleport == Some(id) {
@@ -503,23 +571,47 @@ impl Player {
                 pos,
                 rot,
                 on_ground,
-            } => self.handle_move(pos, rot, on_ground),
-            Inbound::Action(a) => self.handle_action(&a, ctx, out),
+            } => {
+                if !self.is_dead() {
+                    let (old, was_on_ground) = (self.pos, self.on_ground);
+                    self.handle_move(pos, rot, on_ground);
+                    self.moved(old, was_on_ground);
+                }
+            }
+            Inbound::Action(a) if !self.is_dead() => self.handle_action(&a, ctx, out),
+            Inbound::Action(_) => {}
             Inbound::UseItemOn(u) => self.handle_use_item_on(&u, ctx, out),
             Inbound::CarriedItem(slot) => {
                 if (0..9).contains(&slot) {
                     self.selected_slot = slot as u8;
+                    self.stop_using();
                     self.look.equipment_dirty = true;
                 }
             }
             Inbound::CreativeSlot { slot, item } => {
-                if self.game_mode == GameMode::Creative
-                    && slot == -1
-                    && let Some((count, id)) = item
+                if self.game_mode != GameMode::Creative {
+                    return;
+                }
+                let stack = if item.count > 0 {
+                    if item.item <= 0
+                        || !vanadite_data::item_max_stack(item.item)
+                            .is_some_and(|n| item.count <= i32::from(n))
+                    {
+                        return;
+                    }
+                    let Some(key) = Item::from_stack(item) else {
+                        return;
+                    };
+                    Some((key, item.count))
+                } else {
+                    None
+                };
+                if slot == -1
+                    && let Some((key, count)) = stack
                 {
-                    out.thrown.push((self.entity_id, id, count));
-                } else if self.game_mode == GameMode::Creative && (0..46).contains(&slot) {
-                    self.inventory[slot as usize] = item.map(|(count, id)| (id, count));
+                    out.thrown.push((self.entity_id, key, count));
+                } else if (1..46).contains(&slot) {
+                    self.inventory[slot as usize] = stack;
                     self.look.equipment_dirty = true;
                 }
             }
@@ -572,7 +664,33 @@ impl Player {
                 }
             }
             Inbound::Punch => self.look.swing = true,
-            Inbound::UseItem(_) => {}
+            Inbound::UseItem(u) => {
+                if matches!(u.hand.0, 0 | 1)
+                    && self.game_mode != GameMode::Spectator
+                    && !self.fill_bucket(u.hand.0, ctx, out)
+                {
+                    self.start_using(u.hand.0);
+                }
+                self.send(&p::BlockChangedAck {
+                    sequence: u.sequence,
+                });
+            }
+            Inbound::Interact(u) => {
+                if matches!(u.hand.0, 0 | 1) && self.game_mode != GameMode::Spectator {
+                    out.interactions
+                        .push((self.entity_id, u.entity_id.0, u.hand.0));
+                }
+            }
+            Inbound::Attack(target) => {
+                if self.game_mode != GameMode::Spectator && target != self.entity_id {
+                    out.attacks.push((self.entity_id, target));
+                }
+            }
+            Inbound::ClientCommand(action) => {
+                if action == p::client_command::PERFORM_RESPAWN && self.is_dead() {
+                    out.respawns.push(self.entity_id);
+                }
+            }
             Inbound::ChangeGameMode(id) => {
                 // Permission is checked on the game thread.
                 if let Some(mode) = u8::try_from(id).ok().and_then(GameMode::from_id) {
@@ -580,8 +698,13 @@ impl Player {
                 }
             }
             Inbound::Loaded => {}
-            Inbound::Click(click) => out.clicks.push((self.entity_id, click)),
-            Inbound::CloseContainer(id) => out.closed_menus.push((self.entity_id, id)),
+            Inbound::Click(click) => out
+                .windows
+                .push((self.entity_id, WindowAction::Click(click))),
+            Inbound::PlaceRecipe(r) => out.windows.push((self.entity_id, WindowAction::Recipe(r))),
+            Inbound::CloseContainer(id) => {
+                out.windows.push((self.entity_id, WindowAction::Close(id)))
+            }
             Inbound::Closed(reason) => {
                 self.removed.get_or_insert(reason);
             }
@@ -618,7 +741,7 @@ impl Player {
         self.on_ground = on_ground;
     }
 
-    fn set_flag(&mut self, flag: u8, on: bool) {
+    pub(super) fn set_flag(&mut self, flag: u8, on: bool) {
         let flags = if on {
             self.look.shared_flags | flag
         } else {
@@ -638,9 +761,11 @@ impl Player {
     fn can_glide(&self, ctx: &TickCtx<'_>) -> bool {
         !self.on_ground
             && self.game_mode != GameMode::Spectator
-            && ctx
-                .elytra
-                .is_some_and(|e| self.inventory[6].is_some_and(|(item, _)| item == e))
+            && ctx.elytra.is_some_and(|e| {
+                self.inventory[6].is_some_and(|(item, _)| {
+                    item.id == e && item.max_damage().is_some_and(|max| item.damage + 1 < max)
+                })
+            })
     }
 
     fn handle_player_command(&mut self, action: i32, ctx: &TickCtx<'_>) {
@@ -665,6 +790,14 @@ impl Player {
         if self.is_fall_flying() && !self.can_glide(ctx) {
             self.set_flag(p::data::flags::FALL_FLYING, false);
         }
+        if self.is_fall_flying() {
+            self.glide_ticks += 1;
+            if self.glide_ticks.is_multiple_of(20) {
+                self.wear(6, 1)
+            }
+        } else {
+            self.glide_ticks = 0;
+        }
         let pose = if self.is_fall_flying() {
             p::data::pose::FALL_FLYING
         } else if self.look.input & p::input::SHIFT != 0
@@ -681,7 +814,7 @@ impl Player {
         }
     }
 
-    fn in_reach(&self, pos: Position) -> bool {
+    pub(super) fn in_reach(&self, pos: Position) -> bool {
         let dx = f64::from(pos.x) + 0.5 - self.pos.0;
         let dy = f64::from(pos.y) + 0.5 - (self.pos.1 + EYE_HEIGHT);
         let dz = f64::from(pos.z) + 0.5 - self.pos.2;
@@ -707,7 +840,12 @@ impl Player {
                 }
                 return;
             }
+            RELEASE_USE_ITEM => {
+                self.stop_using();
+                return;
+            }
             SWAP_ITEM_WITH_OFFHAND => {
+                self.stop_using();
                 if self.game_mode != GameMode::Spectator {
                     let slot = self.hand_slot(0);
                     self.inventory.swap(slot, 45);
@@ -720,26 +858,32 @@ impl Player {
             _ => return,
         }
         let bp = BlockPos::new(a.pos.x, a.pos.y, a.pos.z);
-        let held = self.inventory[self.hand_slot(0)].and_then(|(item, _)| item_name(item));
+        let tool = self.inventory[self.hand_slot(0)].map(|s| s.0);
+        let held = tool.and_then(item_name);
+        if a.status.0 == START_DESTROY_BLOCK {
+            self.digging = None;
+        }
         let breaks = match (a.status.0, self.game_mode) {
             (START_DESTROY_BLOCK, GameMode::Creative) => held
                 .and_then(vanadite_data::gameplay::item)
                 .and_then(|i| i.tool.as_ref())
                 .is_none_or(|t| t.can_destroy_blocks_in_creative),
             (START_DESTROY_BLOCK, GameMode::Survival) => {
-                let progress = ctx
-                    .world
-                    .block(bp)
-                    .map_or(0.0, |s| self.mining_progress(s, held, ctx));
+                let state = ctx.world.block(bp).unwrap_or(BlockState::AIR);
+                let progress = self.mining_progress(state, held, ctx);
                 if progress >= 1.0 {
                     true
                 } else {
-                    self.digging = Some((bp, ctx.now, progress));
+                    if progress > 0.0 && self.in_reach(a.pos) && self.loaded.contains(&bp.chunk()) {
+                        self.digging = Some((bp, ctx.now, progress, state, tool));
+                    }
                     false
                 }
             }
             (STOP_DESTROY_BLOCK, GameMode::Survival) => match self.digging.take() {
-                Some((pos, started, progress)) if pos == bp => {
+                Some((pos, started, progress, state, original_tool))
+                    if pos == bp && original_tool == tool && ctx.world.block(bp) == Some(state) =>
+                {
                     // Vanilla accepts 70 % of the expected time to allow for latency.
                     let ticks = ctx.now.duration_since(started).as_secs_f32() * 20.0 + 1.0;
                     ticks * progress >= 0.7
@@ -765,25 +909,30 @@ impl Player {
             let allowed = self.in_reach(a.pos)
                 && self.loaded.contains(&bp.chunk())
                 && current.is_some_and(|s| {
-                    !s.is_air() && (self.game_mode == GameMode::Creative || !unbreakable(s))
+                    !s.is_air()
+                        && !matches!(s.block().name, "minecraft:water" | "minecraft:lava")
+                        && (self.game_mode == GameMode::Creative
+                            || (s.physics().hardness >= 0.0 && !unbreakable(s)))
                 });
             if let Some(old) = current.filter(|_| allowed)
-                && ctx.world.set_block(bp, blocks::remains(old)).is_some()
+                && ctx.world.replace_block(bp, old, blocks::remains(old))
             {
                 let mut also = Vec::new();
                 if let Some(other) = blocks::other_part(ctx.world, bp, old)
                     && let Some(o) = ctx.world.block(other)
-                    && ctx.world.set_block(other, blocks::remains(o)).is_some()
+                    && ctx.world.replace_block(other, o, blocks::remains(o))
                 {
                     also.push((other, o, blocks::remains(o)));
                 }
                 let survival = self.game_mode == GameMode::Survival;
+
                 out.player_blocks.push(PlayerBlock {
                     entity_id: self.entity_id,
                     pos: bp,
                     old,
                     new: blocks::remains(old),
                     also,
+                    spent: None,
                     drops: survival
                         .then(|| self.inventory[self.hand_slot(0)].map(|(item, _)| item)),
                 });
@@ -806,7 +955,7 @@ impl Player {
             });
             return;
         }
-        let placed = self.try_place(u, ctx, out);
+        let placed = self.use_tool(u, ctx, out) || self.try_place(u, ctx, out);
         if !placed {
             // Undo the client's prediction for the affected positions.
             for pos in [Some(u.pos), u.pos.offset_face(u.face.0)]
@@ -852,7 +1001,8 @@ impl Player {
                 true
             }
             blocks::Interaction::Open(kind) => {
-                out.open_menus.push((self.entity_id, kind, pos));
+                out.windows
+                    .push((self.entity_id, WindowAction::Open(kind, pos)));
                 true
             }
             blocks::Interaction::Pass => false,
@@ -874,6 +1024,14 @@ impl Player {
             .and_then(vanadite_data::gameplay::item)
             .and_then(|i| i.tool.as_ref());
         let mut speed = tool.map_or(1.0, |t| t.speed(block));
+        if speed > 1.0
+            && let Some((item, _)) = self.inventory[self.hand_slot(0)]
+        {
+            let efficiency = f32::from(item.level("minecraft:efficiency"));
+            if efficiency > 0.0 {
+                speed += efficiency * efficiency + 1.0;
+            }
+        }
         let eyes = BlockPos::new(
             self.pos.0.floor() as i32,
             (self.pos.1 + EYE_HEIGHT).floor() as i32,
@@ -883,6 +1041,8 @@ impl Player {
             .world
             .block(eyes)
             .is_some_and(|s| s.fluid() == vanadite_data::Fluid::Water)
+            && !self.inventory[5]
+                .is_some_and(|(helmet, _)| helmet.level("minecraft:aqua_affinity") > 0)
         {
             speed /= 5.0;
         }
@@ -894,7 +1054,7 @@ impl Player {
     }
 
     /// The slot of the hand used by a packet's `hand` field.
-    fn hand_slot(&self, hand: i32) -> usize {
+    pub(super) fn hand_slot(&self, hand: i32) -> usize {
         if hand == 1 {
             45
         } else {
@@ -915,7 +1075,7 @@ impl Player {
         };
         let is_block = ctx
             .item_blocks
-            .get(item as usize)
+            .get(item.id as usize)
             .copied()
             .flatten()
             .is_some();
@@ -929,6 +1089,9 @@ impl Player {
         let Some(clicked_state) = ctx.world.block(clicked) else {
             return false;
         };
+        if clicked_state.is_air() {
+            return false;
+        }
         let click = blocks::Click {
             clicked,
             face,
@@ -978,6 +1141,7 @@ impl Player {
             new,
             also: applied[1..].to_vec(),
             drops: None,
+            spent: (self.game_mode == GameMode::Survival).then_some((slot, item)),
         });
         if self.game_mode == GameMode::Survival {
             self.take_from_slot(slot, 1);
@@ -1064,7 +1228,7 @@ impl Player {
             }
             match ctx.world.loaded_chunk(pos) {
                 Some(entry) => {
-                    batch.push(chunk_payload(&entry.read()));
+                    batch.push(chunk_payload(&entry));
                     self.loaded.insert(pos);
                 }
                 None if requests < MAX_CHUNK_REQUESTS_PER_TICK => {
@@ -1092,6 +1256,17 @@ impl Player {
             });
             self.unacked_batches += 1;
         }
+    }
+
+    pub(super) fn resend_chunks(&mut self) {
+        self.loaded.clear();
+        self.unacked_batches = 0;
+        self.streamed_all = false;
+        self.center = self.chunk();
+        self.send(&p::SetChunkCacheCenter {
+            x: VarInt(self.center.x),
+            z: VarInt(self.center.z),
+        });
     }
 
     /// Marks that chunk availability changed near the player so streaming resumes.
@@ -1157,15 +1332,15 @@ pub fn item_blocks() -> Vec<Option<BlockState>> {
 }
 
 /// Name of an item id.
-pub fn item_name(item: i32) -> Option<&'static str> {
+pub fn item_name(item: Item) -> Option<&'static str> {
     vanadite_data::static_registry("minecraft:item")?
-        .get(usize::try_from(item).ok()?)
+        .get(usize::try_from(item.id).ok()?)
         .copied()
 }
 
 /// Id of an item name.
-pub fn item_id(name: &str) -> Option<i32> {
-    vanadite_data::static_registry_id("minecraft:item", name).map(|i| i as i32)
+pub fn item_id(name: &str) -> Option<Item> {
+    vanadite_data::static_registry_id("minecraft:item", name).map(|i| Item::new(i as i32))
 }
 
 #[cfg(test)]

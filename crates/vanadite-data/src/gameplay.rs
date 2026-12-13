@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 
 use serde_json::Value;
 
-use crate::{BlockState, block_by_name, tags};
+use crate::{BlockState, tags};
 
 static SOURCE: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -136,10 +136,13 @@ pub struct ItemData {
     pub max_damage: Option<u32>,
     /// Attack damage added to the base of 1.
     pub attack_damage: f32,
+    /// Durability spent per successful attack. The weapon component defaults to one.
+    pub damage_per_attack: u32,
     /// Attack speed modifier added to the base of 4.
     pub attack_speed: f32,
     pub armor: f32,
     pub armor_toughness: f32,
+    pub knockback_resistance: f32,
     pub equip_slot: Option<EquipSlot>,
     /// Item left after use (for example the bowl of a stew).
     pub use_remainder: Option<String>,
@@ -154,6 +157,7 @@ struct Data {
     items: HashMap<String, ItemData>,
     loot: HashMap<String, Value>,
     predicates: HashMap<String, Value>,
+    enchantments: HashMap<String, Value>,
     recipes: Vec<(String, Value)>,
 }
 
@@ -240,8 +244,18 @@ fn parse(v: &Value) -> Data {
         items,
         loot,
         predicates,
+        enchantments: v["enchantments"]
+            .as_object()
+            .expect("run cargo xtask rebuild-gameplay")
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
         recipes,
     }
+}
+
+pub fn enchantment(name: &str) -> Option<&'static Value> {
+    data().enchantments.get(name)
 }
 
 fn parse_item(c: &Value) -> ItemData {
@@ -276,6 +290,9 @@ fn parse_item(c: &Value) -> ItemData {
         tool,
         food,
         consume_seconds,
+        damage_per_attack: c.get("weapon").map_or(0, |w| {
+            w["item_damage_per_attack"].as_u64().unwrap_or(1) as u32
+        }),
         max_damage: c
             .get("max_damage")
             .and_then(Value::as_u64)
@@ -299,6 +316,7 @@ fn parse_item(c: &Value) -> ItemData {
             Some("minecraft:attack_speed") => item.attack_speed += amount,
             Some("minecraft:armor") => item.armor += amount,
             Some("minecraft:armor_toughness") => item.armor_toughness += amount,
+            Some("minecraft:knockback_resistance") => item.knockback_resistance += amount,
             _ => {}
         }
     }
@@ -413,19 +431,31 @@ pub fn in_tag(registry: &str, tag: &str, entry: &str) -> bool {
 
 /// Whether a block is in a block tag.
 pub fn block_in_tag(block: &str, tag: &str) -> bool {
-    static CACHE: OnceLock<std::sync::Mutex<HashMap<(String, String), bool>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
-    let key = (block.to_string(), tag.to_string());
-    if let Ok(map) = cache.lock()
-        && let Some(&hit) = map.get(&key)
-    {
-        return hit;
-    }
-    let hit = block_by_name(block).is_some() && in_tag("minecraft:block", tag, block);
-    if let Ok(mut map) = cache.lock() {
-        map.insert(key, hit);
-    }
-    hit
+    // All tags are immutable. Resolve once and share borrowed names without a global
+    // mutex or allocations on the region tick path.
+    type BlockTags = HashMap<&'static str, std::collections::HashSet<&'static str>>;
+    static CACHE: OnceLock<BlockTags> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let names = crate::static_registry("minecraft:block").expect("block registry");
+            tags()
+                .iter()
+                .find(|r| r.0 == "minecraft:block")
+                .expect("block tags")
+                .1
+                .iter()
+                .map(|&(tag, ids)| {
+                    (
+                        tag,
+                        ids.iter()
+                            .filter_map(|&id| names.get(id as usize).copied())
+                            .collect(),
+                    )
+                })
+                .collect()
+        })
+        .get(tag)
+        .is_some_and(|members| members.contains(block))
 }
 
 /// Whether an item is in an item tag.
@@ -461,6 +491,23 @@ mod tests {
         assert!(default_state("minecraft:air").collision_boxes().is_empty());
         assert!(default_state("minecraft:short_grass").is_replaceable());
         assert!(!default_state("minecraft:stone").is_replaceable());
+    }
+
+    #[test]
+    fn combat_components() {
+        assert_eq!(item("minecraft:apple").expect("apple").damage_per_attack, 0);
+        assert_eq!(
+            item("minecraft:diamond_sword")
+                .expect("sword")
+                .damage_per_attack,
+            1
+        );
+        assert_eq!(
+            item("minecraft:iron_axe").expect("axe").damage_per_attack,
+            2
+        );
+        let chest = item("minecraft:netherite_chestplate").expect("chestplate");
+        assert_eq!(chest.knockback_resistance, 0.1);
     }
 
     #[test]

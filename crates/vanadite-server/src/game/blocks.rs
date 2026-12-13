@@ -785,6 +785,7 @@ pub fn interact(world: &dyn Blocks, pos: BlockPos, state: BlockState) -> Interac
     }
     match s {
         "crafting_table" => Interaction::Open("crafting"),
+        "hopper" => Interaction::Open("hopper"),
         "chest" | "trapped_chest" | "barrel" => Interaction::Open("chest"),
         "ender_chest" => Interaction::Open("ender_chest"),
         "furnace" | "blast_furnace" | "smoker" => Interaction::Open("furnace"),
