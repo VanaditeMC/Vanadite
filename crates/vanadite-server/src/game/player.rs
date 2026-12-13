@@ -139,6 +139,9 @@ pub struct Player {
     pub health: f32,
     /// Block being mined in survival: position, start and progress per tick.
     pub digging: Option<(BlockPos, Instant, f32, BlockState, Option<Item>)>,
+    /// A dig the client finished early: the server completes it once its own progress
+    /// reaches the full block, as vanilla does (position, start, state, tool).
+    pub delayed_destroy: Option<(BlockPos, Instant, BlockState, Option<Item>)>,
     /// The item held by the mouse in an open window.
     pub cursor: Option<Stack>,
     /// Window state id, incremented on every change sent to the client.
@@ -265,6 +268,7 @@ impl Player {
             pending_drops: Vec::new(),
             health: 20.0,
             digging: None,
+            delayed_destroy: None,
             cursor: None,
             state_id: 0,
             menu: None,
@@ -524,6 +528,7 @@ impl Player {
         self.xp_cooldown = self.xp_cooldown.saturating_sub(1);
         self.update_pose(ctx);
         self.tick_vitals(ctx);
+        self.tick_delayed_destroy(ctx, out);
         self.keep_alive(ctx.now);
         self.stream_chunks(ctx, out);
     }
@@ -866,7 +871,9 @@ impl Player {
         let held = tool.and_then(item_name);
         if a.status.0 == START_DESTROY_BLOCK {
             self.digging = None;
+            self.delayed_destroy = None;
         }
+        let mut delayed = false;
         let breaks = match (a.status.0, self.game_mode) {
             (START_DESTROY_BLOCK, GameMode::Creative) => held
                 .and_then(vanadite_data::gameplay::item)
@@ -885,22 +892,33 @@ impl Player {
                 }
             }
             (STOP_DESTROY_BLOCK, GameMode::Survival) => match self.digging.take() {
-                Some((pos, started, progress, state, original_tool))
+                Some((pos, started, _, state, original_tool))
                     if pos == bp && original_tool == tool && ctx.world.block(bp) == Some(state) =>
                 {
-                    // Vanilla accepts 70 % of the expected time to allow for latency.
+                    // Like vanilla: the progress uses the conditions now (on the ground, under
+                    // water), 70 % is accepted for latency, and a slower dig is finished later.
+                    let progress = self.mining_progress(state, held, ctx);
                     let ticks = ctx.now.duration_since(started).as_secs_f32() * 20.0 + 1.0;
-                    ticks * progress >= 0.7
+                    if ticks * progress >= 0.7 {
+                        true
+                    } else {
+                        delayed = progress > 0.0;
+                        if delayed {
+                            self.delayed_destroy = Some((pos, started, state, original_tool));
+                        }
+                        false
+                    }
                 }
                 _ => false,
             },
             (ABORT_DESTROY_BLOCK, _) => {
                 self.digging = None;
+                self.delayed_destroy = None;
                 false
             }
             _ => false,
         };
-        let rejected = matches!(a.status.0, STOP_DESTROY_BLOCK) && !breaks
+        let rejected = matches!(a.status.0, STOP_DESTROY_BLOCK) && !breaks && !delayed
             || a.status.0 == START_DESTROY_BLOCK && self.game_mode == GameMode::Creative && !breaks;
         if rejected && let Some(actual) = ctx.world.block(bp) {
             self.send(&p::BlockUpdate {
@@ -909,8 +927,49 @@ impl Player {
             });
         }
         if breaks {
+            self.break_block(bp, ctx, out);
+        }
+        self.send(&p::BlockChangedAck {
+            sequence: a.sequence,
+        });
+    }
+
+    /// Completes a dig the client finished before the server's own progress was full.
+    fn tick_delayed_destroy(&mut self, ctx: &TickCtx<'_>, out: &mut Outbox) {
+        let Some((bp, started, state, tool)) = self.delayed_destroy else {
+            return;
+        };
+        let held_item = self.inventory[self.hand_slot(0)].map(|s| s.0);
+        let pos = Position::new(bp.x, bp.y, bp.z);
+        let elapsed = ctx.now.duration_since(started).as_secs_f32();
+        if ctx.world.block(bp) != Some(state)
+            || held_item != tool
+            || !self.in_reach(pos)
+            || self.game_mode != GameMode::Survival
+            || elapsed > 60.0
+        {
+            self.delayed_destroy = None;
+            if let Some(actual) = ctx.world.block(bp) {
+                self.send(&p::BlockUpdate {
+                    pos,
+                    state: VarInt(actual.0 as i32),
+                });
+            }
+            return;
+        }
+        let progress = self.mining_progress(state, tool.and_then(item_name), ctx);
+        if progress * (elapsed * 20.0 + 1.0) >= 1.0 {
+            self.delayed_destroy = None;
+            self.break_block(bp, ctx, out);
+        }
+    }
+
+    /// Breaks a block for this player if it is still allowed, or restores the client's view.
+    fn break_block(&mut self, bp: BlockPos, ctx: &TickCtx<'_>, out: &mut Outbox) {
+        let a_pos = Position::new(bp.x, bp.y, bp.z);
+        {
             let current = ctx.world.block(bp);
-            let allowed = self.in_reach(a.pos)
+            let allowed = self.in_reach(a_pos)
                 && self.loaded.contains(&bp.chunk())
                 && current.is_some_and(|s| {
                     !s.is_air()
@@ -942,14 +1001,11 @@ impl Player {
                 });
             } else if let Some(actual) = current {
                 self.send(&p::BlockUpdate {
-                    pos: a.pos,
+                    pos: a_pos,
                     state: VarInt(actual.0 as i32),
                 });
             }
         }
-        self.send(&p::BlockChangedAck {
-            sequence: a.sequence,
-        });
     }
 
     fn handle_use_item_on(&mut self, u: &p::UseItemOn, ctx: &TickCtx<'_>, out: &mut Outbox) {

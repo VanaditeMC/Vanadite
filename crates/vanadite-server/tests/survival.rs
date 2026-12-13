@@ -55,7 +55,8 @@ fn mining_takes_time_and_drops_items_that_can_be_picked_up() -> anyhow::Result<(
             let (x, y, z) = alice.position;
             alice.move_to(x, y, z).await?;
 
-            // Grass by hand takes 0.6 / 1 * 30 = 18 ticks; finishing at once is refused.
+            // Grass by hand takes 0.6 / 1 * 30 = 18 ticks. Finishing at once does not break it
+            // now; like vanilla the server completes the dig when its own time is up.
             let grass = Position::new(1, MIN_Y + 3, 0);
             dig(&mut alice, p::action::START_DESTROY_BLOCK, grass, 1).await?;
             dig(&mut alice, p::action::STOP_DESTROY_BLOCK, grass, 2).await?;
@@ -66,11 +67,10 @@ fn mining_takes_time_and_drops_items_that_can_be_picked_up() -> anyhow::Result<(
                 0,
                 "broken too early"
             );
-
-            // Done properly it breaks and drops dirt next to the player, who picks it up.
-            dig(&mut alice, p::action::START_DESTROY_BLOCK, grass, 3).await?;
-            tokio::time::sleep(Duration::from_millis(1000)).await;
-            dig(&mut alice, p::action::STOP_DESTROY_BLOCK, grass, 4).await?;
+            assert!(
+                !alice.block_updates.iter().any(|(pos, _)| *pos == grass),
+                "an early finish must not reset the block on the client"
+            );
             alice
                 .process_until(|c, _| {
                     c.block_updates
@@ -383,4 +383,59 @@ fn chests_keep_items_across_restarts_and_furnaces_smelt() -> anyhow::Result<()> 
     server.stop();
     server.wait()?;
     second
+}
+
+/// A dig started mid-jump and finished on the ground must use the progress at the finish,
+/// like vanilla. Before, the airborne start made the server reject it and put the block back,
+/// which pushed the real client out of the hole.
+#[test]
+fn dig_started_in_the_air_breaks_without_resetting_the_block() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let server = vanadite_server::start(survival_config(), dir.path())?;
+    let addr = server.local_addr().to_string();
+    let result = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let mut alice = TestClient::join(&addr, "Alice").await?;
+            alice.wait_for_spawn(2).await?;
+            let (x, y, z) = alice.position;
+            // Mid-jump: not on the ground.
+            alice
+                .send(&p::MovePlayerPos {
+                    x,
+                    y: y + 0.4,
+                    z,
+                    flags: 0,
+                })
+                .await?;
+            let grass = Position::new(1, MIN_Y + 3, 0);
+            dig(&mut alice, p::action::START_DESTROY_BLOCK, grass, 1).await?;
+            alice.move_to(x, y, z).await?;
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+            dig(&mut alice, p::action::STOP_DESTROY_BLOCK, grass, 2).await?;
+            alice.process_until(|c, _| c.acked_sequence >= 2).await?;
+            alice
+                .process_until(|c, _| c.block_updates.iter().any(|(pos, _)| *pos == grass))
+                .await?;
+            let updates: Vec<i32> = alice
+                .block_updates
+                .iter()
+                .filter(|(pos, _)| *pos == grass)
+                .map(|(_, s)| *s)
+                .collect();
+            assert_eq!(
+                updates,
+                vec![0],
+                "the block breaks once and is never sent back"
+            );
+            anyhow::Ok(())
+        })
+        .await?
+    });
+    server.stop();
+    server.wait()?;
+    result
 }
