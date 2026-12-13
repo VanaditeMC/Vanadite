@@ -43,7 +43,8 @@ it is tested (see [COMPATIBILITY.md](COMPATIBILITY.md)).
 - [ ] Extend lighting shapes, crop rules, fluid simulation, falling entities, weather and automated farms
 - [ ] Implement redstone circuits, pistons, explosions, portals, dimensions, structures and bosses
 - [x] Measure the own overworld generator against the official one (`docs/worldgen-comparison.md`)
-- [ ] Add a seed-exact `vanilla` generator interpreting the generated noise router, next to `normal`
+- [x] Add a seed-exact `vanilla` generator interpreting the generated noise router, next to `normal`
+- [ ] Add carvers, vanilla features and structures to the `vanilla` generator and decide on the default
 - [ ] Expand gamerules, selector arguments and commands, advancements and datapacks
 - [ ] Profile region workloads, checkpoint latency and memory under multiplayer load
 

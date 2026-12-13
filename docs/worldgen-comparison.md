@@ -93,12 +93,45 @@ the output of an existing generator must ship under a new generator name, with t
 algorithm kept for existing worlds. Otherwise new chunks would no longer fit the old ones.
 Diagnostic additions such as `OverworldGenerator::surface` do not change any output.
 
-## Path to vanilla-exact terrain
+## The `vanilla` generator
 
-The official noise router (density functions, noise parameters, aquifer and surface rules) is
-data, produced by the data generator under `worldgen/`. The overworld biome parameter points are
-in `reports/biome_parameters`. A seed-exact generator would therefore be an independently written
-Rust interpreter for this data, with independent implementations of the required random number
-generators and noise functions, checked column by column against the reference above. It would
-be a new generator (for example `vanilla`) next to `normal`, so existing worlds remain unchanged.
-It is not implemented.
+The `vanilla` generator (`crates/vanadite-world/src/vanilla/`, selected with
+`generator = "vanilla"` in `[world]`) is an independently written Rust interpreter for the
+generated noise router, noises, biome parameter points and material rules. It has its own
+implementations of the random number generators (Xoroshiro128++, MD5 and SHA-256 seeding) and the
+noise functions. It covers the noise stage (terrain, noise caves, aquifers), biomes, the surface
+rules, eroded badlands pillars and the spawn search.
+
+Plants, ores outside the ore veins and trees come from Vanadite's own feature placement (shared
+with `normal`, vanilla biomes mapped to the closest `normal` biome). They are **not**
+vanilla-identical. Carvers (canyons and the older cave carvers), frozen-ocean icebergs, the
+vanilla features and structures are not generated yet.
+
+Development-time checks against the official 26.4 jar (`cargo xtask noise-probe SEED`, then
+`cargo run --release -p vanadite-world --example noise_check -- .mcdata/26.4/noise-probe-SEED.json`):
+
+| Check | Seed 1 (600 points) | Seed 12345 (120 points) |
+|---|---|---|
+| Noise values bit-identical | 39000 / 39000 | 7800 / 7800 |
+| Density function values bit-identical | 18600 / 18600 | 3720 / 3720 |
+| Biomes identical | 600 / 600 | 120 / 120 |
+| Noise-stage columns identical (air, water, lava, solid) | 24576 / 24576 blocks | 24576 / 24576 blocks |
+
+The column comparison above, run with
+`worldgen_compare .mcdata/26.4/worldgen-SEED.json vanilla`:
+
+| Measure | Seed 12345 official | Seed 12345 `vanilla` | Seed 1 official | Seed 1 `vanilla` |
+|---|---|---|---|---|
+| Spawn | chunk (6, −2), around (104, −24) | (104, 136, −24) | chunk (10, 10), around (168, 168) | (168, 70, 168) |
+| Mean terrain height | 72.3 | 71.7 | 60.7 | 60.1 |
+| Mean absolute height difference | 0.6 blocks | | 0.6 blocks | |
+| Highest sampled terrain | 197 | 197 | 162 | 162 |
+| Columns below sea level | 34.5 % | 35.3 % | 52.6 % | 53.2 % |
+| Same biome | 99.6 % | | 99.8 % | |
+| Open space below the surface | 7.2 % | 7.2 % | 6.5 % | 6.5 % |
+
+The remaining height difference comes from how the topmost block is found: the reference uses
+the official `OCEAN_FLOOR_WG` heightmap, `vanilla` searches the final density around the
+preliminary surface. The biome differences come from sampling the biome one block above that
+height. The surface rules have no automated comparison yet. Tests cover determinism, a dry spawn
+and trees across chunk borders. `normal` remains the default for new worlds.
