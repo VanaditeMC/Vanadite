@@ -35,12 +35,15 @@ it is tested (see [COMPATIBILITY.md](COMPATIBILITY.md)).
 - [x] Test crop planting, irrigation, gravity, night spawning, cattle breeding and zombie pursuit
 - [x] Recover a partially written world checkpoint in an integration test
 - [ ] Recheck grass mining, held stacks, drops and position corrections with a real client after fixing the action ordinals
-- [ ] Fix zombie movement and missing ambient and combat audio, then verify with two clients
+- [x] Fix zombie movement and missing mob, combat, block and footstep audio (tests with two simulated clients)
+- [ ] Confirm movement and audio with two unmodified clients
 - [ ] Validate gameplay and packet layouts with a stock 26.4 client and a reference server
 - [ ] Complete item components, recipe unlocks, special recipes, enchanting, anvils and workstations
 - [ ] Complete movement validation, effects, sleep, combat and mob behaviour, including villagers and trades
 - [ ] Extend lighting shapes, crop rules, fluid simulation, falling entities, weather and automated farms
 - [ ] Implement redstone circuits, pistons, explosions, portals, dimensions, structures and bosses
+- [x] Measure the own overworld generator against the official one (`docs/worldgen-comparison.md`)
+- [ ] Add a seed-exact `vanilla` generator interpreting the generated noise router, next to `normal`
 - [ ] Expand gamerules, selector arguments and commands, advancements and datapacks
 - [ ] Profile region workloads, checkpoint latency and memory under multiplayer load
 

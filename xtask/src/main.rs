@@ -78,6 +78,27 @@ fn main() -> Result<()> {
             )?;
             Ok(())
         }
+        Some("worldgen-reference") => {
+            let seed: i64 = args.get(1).map_or(Ok(12345), |s| s.parse())?;
+            let version = pinned_version(&root)?;
+            let cache = root.join(".mcdata").join(&version);
+            let out = cache.join(format!("worldgen-{seed}.json"));
+            println!("Sampling the official overworld generator for seed {seed} ...");
+            java_helper(
+                &root,
+                &cache.join("work"),
+                &version,
+                "WorldgenReference",
+                &[
+                    seed.to_string().as_ref(),
+                    "2048".as_ref(),
+                    "128".as_ref(),
+                    out.as_os_str(),
+                ],
+            )?;
+            println!("Wrote {}", out.display());
+            Ok(())
+        }
         Some("check-version") => check_version(&root),
         Some("set-version") => {
             let id = args
@@ -89,7 +110,7 @@ fn main() -> Result<()> {
         }
         _ => {
             eprintln!(
-                "usage: cargo xtask <extract-data | rebuild-gameplay | check-version | set-version <id>>"
+                "usage: cargo xtask <extract-data | rebuild-gameplay | worldgen-reference [seed] | check-version | set-version <id>>"
             );
             std::process::exit(2);
         }
@@ -631,6 +652,17 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
 /// Runs `xtask/java/BlockProperties.java` against the server classes that the data generator
 /// unpacked into `work`.
 fn block_properties(root: &Path, work: &Path, version: &str, out: &Path) -> Result<()> {
+    java_helper(root, work, version, "BlockProperties", &[out.as_os_str()])
+}
+
+/// Runs one of our helpers in `xtask/java` against the official server jar and its libraries.
+fn java_helper(
+    root: &Path,
+    work: &Path,
+    version: &str,
+    helper: &str,
+    args: &[&std::ffi::OsStr],
+) -> Result<()> {
     let server = work
         .join("versions")
         .join(version)
@@ -653,14 +685,15 @@ fn block_properties(root: &Path, work: &Path, version: &str, out: &Path) -> Resu
         .current_dir(work)
         .arg("-cp")
         .arg(classpath)
-        .arg(root.join("xtask").join("java").join("BlockProperties.java"))
-        .arg(out)
+        .arg(
+            root.join("xtask")
+                .join("java")
+                .join(format!("{helper}.java")),
+        )
+        .args(args)
         .status()
         .context("failed to start `java`")?;
-    ensure!(
-        status.success(),
-        "block property helper failed with {status}"
-    );
+    ensure!(status.success(), "{helper} failed with {status}");
     Ok(())
 }
 

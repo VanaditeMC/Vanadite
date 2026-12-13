@@ -442,6 +442,13 @@ impl OverworldGenerator {
         }
     }
 
+    /// The topmost terrain block and the biome of a column, for comparisons with other
+    /// generators.
+    pub fn surface(&self, x: i32, z: i32) -> (i32, &'static str) {
+        let column = self.column(x, z);
+        (column.height, column.biome.name())
+    }
+
     fn biome_id(&self, biome: Biome) -> u32 {
         self.biome_ids[Biome::ALL.iter().position(|&b| b == biome).unwrap_or(0)]
     }
