@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 use vanadite_vwf::{LevelData, VwfWorld};
 use vanadite_world::region::RegionExecutor;
+use vanadite_world::vanilla::generator::VanillaGenerator;
 use vanadite_world::{
     ChunkPos, ChunkStorage, FlatGenerator, Geometry, OverworldGenerator, TerrainGenerator, World,
     WorldGenerator,
@@ -367,6 +368,11 @@ fn make_generator(name: &str, seed: i64, geometry: Geometry) -> Box<dyn WorldGen
     match name {
         n if n == GeneratorKind::Flat.name() => Box::new(FlatGenerator::new(geometry)),
         n if n == GeneratorKind::Terrain.name() => Box::new(TerrainGenerator::new(seed, geometry)),
+        n if n == GeneratorKind::Vanilla.name() => Box::new(
+            // The data is compiled in, so this only fails for a broken build.
+            VanillaGenerator::new(seed, geometry)
+                .expect("embedded vanilla worldgen data is invalid"),
+        ),
         _ => Box::new(OverworldGenerator::new(seed, geometry)),
     }
 }

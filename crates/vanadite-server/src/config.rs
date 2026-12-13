@@ -214,6 +214,9 @@ impl GameMode {
 pub enum GeneratorKind {
     /// Biomes, rivers, mountains, caves, ores and trees.
     Normal,
+    /// The official overworld terrain, aquifers, biomes and surface for the seed (no caves
+    /// from carvers, trees, plants or structures yet).
+    Vanilla,
     /// The first, simpler height-field generator (kept for worlds created with it).
     Terrain,
     Flat,
@@ -223,6 +226,7 @@ impl GeneratorKind {
     pub fn name(self) -> &'static str {
         match self {
             GeneratorKind::Normal => "normal",
+            GeneratorKind::Vanilla => "vanilla",
             GeneratorKind::Terrain => "terrain",
             GeneratorKind::Flat => "flat",
         }
