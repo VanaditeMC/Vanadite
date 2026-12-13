@@ -142,7 +142,7 @@ impl Biome {
         )
     }
 
-    fn is_mountain(self) -> bool {
+    pub(crate) fn is_mountain(self) -> bool {
         matches!(
             self,
             Biome::WindsweptHills | Biome::StonyPeaks | Biome::SnowySlopes | Biome::FrozenPeaks
@@ -168,14 +168,14 @@ impl Biome {
 
 /// What one column of terrain looks like.
 #[derive(Debug, Clone, Copy)]
-struct Column {
+pub(crate) struct Column {
     /// Y of the topmost terrain block.
-    height: i32,
-    biome: Biome,
+    pub(crate) height: i32,
+    pub(crate) biome: Biome,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TreeKind {
+pub(crate) enum TreeKind {
     Oak,
     Birch,
     Spruce,
@@ -632,20 +632,34 @@ impl OverworldGenerator {
 
     /// The tree growing from this column, if any. At most one per 3×3 cell.
     fn tree_at(&self, x: i32, z: i32, col: Column, slope: i32) -> Option<TreeKind> {
+        // Trees only grow on intact ground.
+        if !self.is_tree_cell(x, z, col.biome)
+            || self.carves_at(x, col.height, z, col.height, false)
+        {
+            return None;
+        }
+        self.tree_on_ground(x, z, col, slope)
+    }
+
+    /// Whether this column is its 3×3 cell's tree candidate and the cell has a tree in this
+    /// biome (cheap; needs no terrain height).
+    pub(crate) fn is_tree_cell(&self, x: i32, z: i32, biome: Biome) -> bool {
         let (cx, cz) = (x.div_euclid(3), z.div_euclid(3));
         let pick = self.hash(cx, 7001, cz);
-        if (x.rem_euclid(3), z.rem_euclid(3)) != ((pick % 3) as i32, ((pick / 3) % 3) as i32) {
-            return None;
-        }
+        (x.rem_euclid(3), z.rem_euclid(3)) == ((pick % 3) as i32, ((pick / 3) % 3) as i32)
+            && self.chance(cx, cz, 7002) < biome.tree_chance()
+    }
+
+    /// The tree of a tree cell candidate on dry, gentle ground.
+    pub(crate) fn tree_on_ground(
+        &self,
+        x: i32,
+        z: i32,
+        col: Column,
+        slope: i32,
+    ) -> Option<TreeKind> {
         let biome = col.biome;
         if col.height < self.geometry.sea_level || slope > 2 {
-            return None;
-        }
-        if self.chance(cx, cz, 7002) >= biome.tree_chance() {
-            return None;
-        }
-        // Trees only grow on intact ground.
-        if self.carves_at(x, col.height, z, col.height, false) {
             return None;
         }
         let roll = self.chance(x, z, 7003);
@@ -729,7 +743,14 @@ impl OverworldGenerator {
         out
     }
 
-    fn place_tree(&self, chunk: &mut Chunk, kind: TreeKind, x: i32, ground: i32, z: i32) {
+    pub(crate) fn place_tree(
+        &self,
+        chunk: &mut Chunk,
+        kind: TreeKind,
+        x: i32,
+        ground: i32,
+        z: i32,
+    ) {
         let (log, leaves) = *self.blocks.tree(kind);
         let shape = self.tree_shape(kind, x, z);
         let logs: Vec<(i32, i32, i32)> = shape
@@ -766,7 +787,14 @@ impl OverworldGenerator {
     }
 
     /// Plants on one column of the chunk (column-local; trees come later and may replace them).
-    fn decorate_column(&self, chunk: &mut Chunk, x: i32, z: i32, col: Column, grid: &ColumnGrid) {
+    pub(crate) fn decorate_column(
+        &self,
+        chunk: &mut Chunk,
+        x: i32,
+        z: i32,
+        col: Column,
+        neighbour: &dyn Fn(i32, i32) -> Column,
+    ) {
         let b = &self.blocks;
         let sea = self.geometry.sea_level;
         let top = chunk.block(x, col.height, z);
@@ -804,7 +832,7 @@ impl OverworldGenerator {
         // Sugar cane beside water.
         if col.height == sea - 1 && (top == b.grass || top == b.sand) && roll < 0.15 {
             let wet = [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|&(dx, dz)| {
-                let n = grid.get(x + dx, z + dz);
+                let n = neighbour(x + dx, z + dz);
                 n.height < sea - 1 && !n.biome.is_frozen()
             });
             if wet {
@@ -887,7 +915,7 @@ impl OverworldGenerator {
         }
     }
 
-    fn place_ores(&self, chunk: &mut Chunk, mountains: bool) {
+    pub(crate) fn place_ores(&self, chunk: &mut Chunk, mountains: bool) {
         let b = &self.blocks;
         let g = self.geometry;
         let (bx, bz) = (chunk.pos.x * 16, chunk.pos.z * 16);
@@ -1105,7 +1133,7 @@ impl WorldGenerator for OverworldGenerator {
         for lz in 0..16 {
             for lx in 0..16 {
                 let (x, z) = (bx + lx, bz + lz);
-                self.decorate_column(&mut chunk, x, z, grid.get(x, z), &grid);
+                self.decorate_column(&mut chunk, x, z, grid.get(x, z), &|x, z| grid.get(x, z));
             }
         }
 
