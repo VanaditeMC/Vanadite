@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 
 use vanadite_data::Fluid;
+use vanadite_world::vanilla::generator::VanillaGenerator;
 use vanadite_world::{ChunkPos, Geometry, OverworldGenerator, WorldGenerator};
 
 struct Sample {
@@ -54,7 +55,8 @@ fn top(counts: &HashMap<String, u32>, n: usize, total: usize) -> String {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::args()
         .nth(1)
-        .ok_or("usage: worldgen_compare <worldgen-SEED.json>")?;
+        .ok_or("usage: worldgen_compare <worldgen-SEED.json> [normal|vanilla]")?;
+    let vanilla = std::env::args().nth(2).as_deref() == Some("vanilla");
     let reference: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
     let seed = reference["seed"].as_i64().ok_or("seed")?;
     let samples: Vec<Sample> = reference["samples"]
@@ -81,7 +83,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .unwrap_or(0),
     };
-    let ours = OverworldGenerator::new(seed, geometry);
+    let normal = OverworldGenerator::new(seed, geometry);
+    let exact_generator = if vanilla {
+        Some(VanillaGenerator::new(seed, geometry)?)
+    } else {
+        None
+    };
+    let ours: &dyn WorldGenerator = match &exact_generator {
+        Some(g) => g,
+        None => &normal,
+    };
+    let surface = |x: i32, z: i32| match &exact_generator {
+        Some(g) => g.surface(x, z),
+        None => normal.surface(x, z),
+    };
 
     let (mut diff, mut theirs_sum, mut ours_sum) = (0i64, 0i64, 0i64);
     let (mut theirs_max, mut ours_max) = (i32::MIN, i32::MIN);
@@ -91,7 +106,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (mut theirs_open, mut theirs_total, mut ours_open, mut ours_total) =
         (0u64, 0u64, 0u64, 0u64);
     for s in &samples {
-        let (height, biome) = ours.surface(s.x, s.z);
+        let (height, biome) = surface(s.x, s.z);
         diff += i64::from((height - s.height).abs());
         theirs_sum += i64::from(s.height);
         ours_sum += i64::from(height);
