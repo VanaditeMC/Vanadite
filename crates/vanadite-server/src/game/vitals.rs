@@ -40,6 +40,10 @@ pub struct Vitals {
     using: Option<(usize, Item, u32)>,
     /// Ticks since the last attack, for the attack cooldown.
     pub since_attack: u32,
+    /// Charge of the last attack (0 to 1), for the strong or weak attack sound.
+    pub last_charge: f32,
+    /// Damage of the last landing, for the small or big fall sound.
+    pub last_fall: f32,
     held: Option<i32>,
     /// Values last sent with `SetHealth`.
     sent: Option<(f32, i32, f32)>,
@@ -66,6 +70,8 @@ impl Default for Vitals {
             last_hurt: 0.0,
             using: None,
             since_attack: 100,
+            last_charge: 0.0,
+            last_fall: 0.0,
             held: None,
             sent: None,
             sent_air: MAX_AIR,
@@ -332,6 +338,7 @@ impl Player {
         };
         let damage = ((distance - safe - 1e-7).max(0.0) * factor).ceil() as f32;
         if damage > 0.0 {
+            self.vitals.last_fall = damage;
             self.hurt(damage, kind, None);
         }
     }
@@ -713,6 +720,7 @@ impl Player {
         });
         let period = 20.0 / speed.max(0.1);
         let charge = ((self.vitals.since_attack as f32 + 0.5) / period).clamp(0.0, 1.0);
+        self.vitals.last_charge = charge;
         self.vitals.since_attack = 0;
         let mut damage = damage * (0.2 + charge * charge * 0.8);
         let sprinting = self.look.shared_flags & p::data::flags::SPRINTING != 0;
@@ -759,6 +767,44 @@ impl Game {
                         other.send(&packet);
                     }
                 }
+                // Like `Player::playSound`: the hurt player's own client plays it already.
+                let player = &self.players[pi];
+                let sound = if player.health <= 0.0 {
+                    "minecraft:entity.player.death"
+                } else {
+                    player_hurt_sound(kind)
+                };
+                if kind == "minecraft:fall" {
+                    let fall = if player.vitals.last_fall > 4.0 {
+                        "minecraft:entity.player.big_fall"
+                    } else {
+                        "minecraft:entity.player.small_fall"
+                    };
+                    let pos = player.pos;
+                    self.play_sound(
+                        super::sound::Sound {
+                            name: fall,
+                            source: p::sound_source::PLAYERS,
+                            pos,
+                            volume: 1.0,
+                            pitch: 1.0,
+                        },
+                        Some(entity_id),
+                    );
+                }
+                let player = &self.players[pi];
+                let pos = player.pos;
+                let pitch = 1.0 + (self.rng.next_f32() - self.rng.next_f32()) * 0.2;
+                self.play_sound(
+                    super::sound::Sound {
+                        name: sound,
+                        source: p::sound_source::PLAYERS,
+                        pos,
+                        volume: 1.0,
+                        pitch,
+                    },
+                    Some(entity_id),
+                );
             }
             // Region actions and attacks on the game thread must be reflected in the
             // same health packet, including the final hit before the death screen.
@@ -961,6 +1007,8 @@ impl Game {
         if knockback {
             a.set_flag(p::data::flags::SPRINTING, false);
         }
+        let charged = a.vitals.last_charge > 0.9;
+        self.attack_sounds(a_pos, knockback, critical, charged);
         if critical {
             let event = p::Animate {
                 entity_id: VarInt(target),
@@ -1022,6 +1070,19 @@ pub(super) fn obstructs(start: [f64; 3], end: [f64; 3], b: Aabb) -> bool {
         }
     }
     near < far
+}
+
+/// Hurt sound of a player for a damage type.
+fn player_hurt_sound(kind: &str) -> &'static str {
+    match kind {
+        "minecraft:drown" => "minecraft:entity.player.hurt_drown",
+        "minecraft:on_fire" | "minecraft:in_fire" | "minecraft:lava" | "minecraft:hot_floor" => {
+            "minecraft:entity.player.hurt_on_fire"
+        }
+        "minecraft:freeze" => "minecraft:entity.player.hurt_freeze",
+        "minecraft:sweet_berry_bush" => "minecraft:entity.player.hurt_sweet_berry_bush",
+        _ => "minecraft:entity.player.hurt",
+    }
 }
 
 #[cfg(test)]

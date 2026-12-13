@@ -19,6 +19,7 @@ mod physics;
 pub mod player;
 pub mod plugins;
 mod scheduled;
+mod sound;
 mod storage;
 mod vitals;
 mod weather;

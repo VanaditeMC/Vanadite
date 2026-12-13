@@ -1071,3 +1071,24 @@ packet!(ClientCommand = sb::CLIENT_COMMAND; { action: VarInt });
 pub mod client_command {
     pub const PERFORM_RESPAWN: i32 = 0;
 }
+
+// A sound at a position. The sound is a `minecraft:sound_event` registry id plus one (zero
+// would introduce an inline definition); coordinates are in eighths of a block.
+packet!(SoundAt = cb::SOUND; {
+    sound: VarInt,
+    source: VarInt,
+    x: i32,
+    y: i32,
+    z: i32,
+    volume: f32,
+    pitch: f32,
+    seed: i64,
+});
+
+/// Sound categories (`SoundSource` order).
+pub mod sound_source {
+    pub const BLOCKS: i32 = 4;
+    pub const HOSTILE: i32 = 5;
+    pub const NEUTRAL: i32 = 6;
+    pub const PLAYERS: i32 = 7;
+}

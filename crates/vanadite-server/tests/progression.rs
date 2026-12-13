@@ -714,6 +714,13 @@ fn zombie_pursuit_and_melee_loot() -> Result<()> {
         assert_eq!(hit.cause.0, zombie.entity_id.0 + 1);
         assert!(next::<p::SetHealth>(&mut c).await?.health < 20.);
         for _ in 0..3 {
+            // Knockback pushes the zombie away; hit again once it is back within reach.
+            c.process_until(|c, _| {
+                c.entities
+                    .get(&zombie.entity_id.0)
+                    .is_some_and(|z| (z.0 - c.position.0).hypot(z.2 - c.position.2) < 2.5)
+            })
+            .await?;
             c.send(&p::Attack {
                 entity_id: zombie.entity_id,
             })
@@ -749,6 +756,105 @@ fn natural_night_spawn_keeps_distance() -> Result<()> {
         assert!(cmd.send("time set midnight"));
         let z = entity(&mut c, "minecraft:zombie").await?;
         assert!((c.position.0 - z.x).hypot(c.position.2 - z.z) > 24.);
+        Ok(())
+    })
+}
+
+fn sound_id(name: &str) -> i32 {
+    vanadite_data::static_registry_id("minecraft:sound_event", name).expect("sound") as i32 + 1
+}
+
+/// Collects sounds (registry id + 1) and death events of `entity` until `deadline`.
+async fn listen(
+    c: &mut TestClient,
+    entity: i32,
+    deadline: tokio::time::Instant,
+) -> Result<(Vec<i32>, u32)> {
+    let mut sounds = Vec::new();
+    let mut deaths = 0;
+    c.process_until(|_, r| {
+        if r.id == p::SoundAt::ID
+            && let Ok(s) = p::SoundAt::from_body(&r.body)
+        {
+            sounds.push(s.sound.0);
+        }
+        if r.id == p::EntityEvent::ID
+            && let Ok(e) = p::EntityEvent::from_body(&r.body)
+            && e.entity_id == entity
+            && e.event == p::entity_event::DEATH
+        {
+            deaths += 1;
+        }
+        tokio::time::Instant::now() >= deadline
+    })
+    .await?;
+    Ok((sounds, deaths))
+}
+
+#[test]
+fn zombie_hits_and_death_are_heard_once_by_attacker_and_watcher() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    run(dir.path(), |addr, cmd| async move {
+        let mut hunter = TestClient::join(&addr, "Hunter").await?;
+        hunter.wait_for_spawn(1).await?;
+        let mut watcher = TestClient::join(&addr, "Watcher").await?;
+        watcher.wait_for_spawn(1).await?;
+        for line in [
+            "gamerule spawn_mobs false",
+            "time set midnight",
+            "gamerule advance_time false",
+            "give Hunter netherite_sword",
+            "summon zombie 2 -60 0",
+        ] {
+            assert!(cmd.send(line));
+        }
+        let zombie = entity(&mut hunter, "minecraft:zombie").await?.entity_id.0;
+        entity(&mut watcher, "minecraft:zombie").await?;
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+
+        let hurt = sound_id("minecraft:entity.zombie.hurt");
+        let death = sound_id("minecraft:entity.zombie.death");
+        let strong = sound_id("minecraft:entity.player.attack.strong");
+        let mut heard: [Vec<i32>; 2] = [Vec::new(), Vec::new()];
+        let mut death_events = [0, 0];
+        let mut hits = 0;
+        while !heard[0].contains(&death) && hits < 5 {
+            hunter
+                .send(&p::Attack {
+                    entity_id: VarInt(zombie),
+                })
+                .await?;
+            hits += 1;
+            // Past the 10 invulnerable ticks and the attack cooldown.
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(1100);
+            let (sounds, deaths) = listen(&mut hunter, zombie, deadline).await?;
+            heard[0].extend(sounds);
+            death_events[0] += deaths;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        let (sounds, deaths) = listen(&mut watcher, zombie, deadline).await?;
+        heard[1].extend(sounds);
+        death_events[1] += deaths;
+        let count = |i: usize, s: i32| heard[i].iter().filter(|x| **x == s).count();
+        for i in 0..2 {
+            assert_eq!(
+                count(i, strong),
+                3,
+                "one charged attack sound per hit, client {i}"
+            );
+            // Netherite sword: 9 damage, 7.56 after the zombie's armour, so the third hit kills.
+            assert_eq!(
+                count(i, hurt),
+                2,
+                "one hurt sound per non-lethal hit, client {i}"
+            );
+            assert_eq!(count(i, death), 1, "one death sound, client {i}");
+        }
+        assert_eq!(death_events, [1, 1], "one death animation");
+        // The body disappears after the death animation.
+        hunter
+            .process_until(|c, _| !c.entities.contains_key(&zombie))
+            .await?;
         Ok(())
     })
 }

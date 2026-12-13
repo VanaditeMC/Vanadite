@@ -45,7 +45,11 @@ fn adjacent(world: &dyn Blocks, from: BlockPos, dir: Dir) -> Option<BlockPos> {
 }
 
 pub(super) fn path(world: &dyn Blocks, from: BlockPos, to: BlockPos) -> VecDeque<Pos> {
-    let h = |p: BlockPos| (p.x - to.x).abs() + (p.z - to.z).abs() + (p.y - to.y).abs();
+    // Costs in tenths of a block: 10 straight, 14 diagonal, 10 per level climbed or dropped.
+    let h = |p: BlockPos| {
+        let (dx, dz) = ((p.x - to.x).abs(), (p.z - to.z).abs());
+        10 * dx.max(dz) + 4 * dx.min(dz) + 10 * (p.y - to.y).abs()
+    };
     let mut queue = BinaryHeap::from([Reverse((h(from), 0, from.x, from.y, from.z))]);
     let mut visited = HashMap::from([(from, (0, from))]);
     let mut end = from;
@@ -63,11 +67,25 @@ pub(super) fn path(world: &dyn Blocks, from: BlockPos, to: BlockPos) -> VecDeque
         if end == to {
             break;
         }
-        for dir in HORIZONTAL {
-            let Some(p) = adjacent(world, pos, dir) else {
-                continue;
-            };
-            let new = cost + 1 + (p.y - pos.y).abs();
+        let mut steps: Vec<(BlockPos, i32)> = Vec::with_capacity(8);
+        let mut flat = [false; 4];
+        for (k, dir) in HORIZONTAL.into_iter().enumerate() {
+            if let Some(p) = adjacent(world, pos, dir) {
+                flat[k] = p.y == pos.y;
+                steps.push((p, 10 + 10 * (p.y - pos.y).abs()));
+            }
+        }
+        // Diagonals only on level ground with both side cells free, so no corner is cut.
+        for (a, b) in [(0, 1), (1, 2), (2, 3), (3, 0)] {
+            if flat[a] && flat[b] {
+                let d = step(step(pos, HORIZONTAL[a]), HORIZONTAL[b]);
+                if stands(world, d) {
+                    steps.push((d, 14));
+                }
+            }
+        }
+        for (p, step_cost) in steps {
+            let new = cost + step_cost;
             if visited.get(&p).is_some_and(|(old, _)| *old <= new) {
                 continue;
             }
@@ -111,5 +129,30 @@ mod tests {
         assert!(route.iter().any(|p| p.1 == 1.0));
         assert!(!route.contains(&(1.5, 0.0, 0.5)));
         assert!(path(&Map, BlockPos::new(0, 0, 0), BlockPos::new(0, 0, 300)).len() <= 128);
+    }
+}
+
+#[cfg(test)]
+mod diagonal_tests {
+    use super::*;
+    use vanadite_data::{BlockState, default_state};
+
+    struct Field;
+    impl Blocks for Field {
+        fn get(&self, p: BlockPos) -> Option<BlockState> {
+            Some(if p.y < 0 {
+                default_state("minecraft:stone")
+            } else {
+                BlockState::AIR
+            })
+        }
+    }
+
+    #[test]
+    fn open_ground_is_crossed_diagonally_without_zigzag() {
+        let route = path(&Field, BlockPos::new(0, 0, 0), BlockPos::new(5, 0, 5));
+        // Five diagonal steps instead of ten alternating straight ones.
+        assert_eq!(route.len(), 5);
+        assert_eq!(route.back(), Some(&center(BlockPos::new(5, 0, 5))));
     }
 }
