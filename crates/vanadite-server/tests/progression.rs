@@ -959,3 +959,68 @@ fn others_hear_placing_breaking_and_footsteps_but_not_the_player_themself() -> R
         Ok(())
     })
 }
+
+#[test]
+fn shulker_box_keeps_its_contents_when_broken_moved_and_saved() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let has = |c: &TestClient, name: &str| c.inventory.values().any(|(i, _)| *i == id(name));
+    run(dir.path(), |addr, cmd| async move {
+        let mut a = TestClient::join(&addr, "Alice").await?;
+        a.wait_for_spawn(1).await?;
+        for line in [
+            "give Alice red_shulker_box",
+            "give Alice emerald 11",
+            "give Alice netherite_pickaxe",
+        ] {
+            assert!(cmd.send(line));
+        }
+        a.process_until(|c, _| c.inventory.len() == 3).await?;
+        use_on(&mut a, 2, -61, 1).await?;
+        let window = open_chest(&mut a, 2, 2).await?;
+        a.click(window, 55, 0, p::click::QUICK_MOVE).await?;
+        assert_eq!(a.slot(0), (id("minecraft:emerald"), 11));
+        a.send(&p::ServerboundContainerClose {
+            container_id: VarInt(window),
+        })
+        .await?;
+        // Mine it with the pickaxe and pick the box up.
+        a.send(&p::SetCarriedItem { slot: 2 }).await?;
+        let pos = Position::new(2, -60, 0);
+        dig(&mut a, p::action::START_DESTROY_BLOCK, pos, 3).await?;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        dig(&mut a, p::action::STOP_DESTROY_BLOCK, pos, 4).await?;
+        a.move_to(2.5, -60.0, 0.5).await?;
+        a.process_until(|c, _| has(c, "minecraft:red_shulker_box"))
+            .await?;
+        // Place it elsewhere: the emeralds are inside.
+        a.send(&p::SetCarriedItem { slot: 0 }).await?;
+        use_on(&mut a, -1, -61, 5).await?;
+        open_chest(&mut a, -1, 6).await?;
+        assert_eq!(a.slot(0), (id("minecraft:emerald"), 11));
+        a.send(&p::ServerboundContainerClose {
+            container_id: VarInt(a.window.as_ref().map_or(0, |w| w.0)),
+        })
+        .await?;
+        // Break it again and keep it in the inventory over a restart.
+        a.send(&p::SetCarriedItem { slot: 2 }).await?;
+        let pos = Position::new(-1, -60, 0);
+        dig(&mut a, p::action::START_DESTROY_BLOCK, pos, 7).await?;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        dig(&mut a, p::action::STOP_DESTROY_BLOCK, pos, 8).await?;
+        a.move_to(-0.5, -60.0, 0.5).await?;
+        a.process_until(|c, _| has(c, "minecraft:red_shulker_box"))
+            .await?;
+        Ok(())
+    })?;
+    run(dir.path(), |addr, _| async move {
+        let mut a = TestClient::join(&addr, "Alice").await?;
+        a.wait_for_spawn(1).await?;
+        a.process_until(|c, _| has(c, "minecraft:red_shulker_box"))
+            .await?;
+        a.send(&p::SetCarriedItem { slot: 0 }).await?;
+        use_on(&mut a, 2, -61, 1).await?;
+        open_chest(&mut a, 2, 2).await?;
+        assert_eq!(a.slot(0), (id("minecraft:emerald"), 11));
+        Ok(())
+    })
+}

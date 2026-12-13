@@ -558,12 +558,14 @@ impl Decode for EntityData {
 
 /// Components supported on both inventory and equipment packets.
 /// Enchantments are sorted (registry id, level) pairs, padded with zero levels.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// `contents` is the [`container_contents`] id of a `minecraft:container` component (0 = none).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct ItemStack {
     pub item: i32,
     pub count: i32,
     pub damage: u32,
     pub enchantments: [(u8, u8); 8],
+    pub contents: u32,
 }
 
 impl ItemStack {
@@ -572,7 +574,66 @@ impl ItemStack {
         count: 0,
         damage: 0,
         enchantments: [(0, 0); 8],
+        contents: 0,
     };
+}
+
+/// Item container contents (`minecraft:container`, e.g. of a shulker box item), interned as
+/// immutable values so that item stacks stay small `Copy` values: copying a stack shares its
+/// contents, and changing contents always creates a new id. Ids are never reused.
+pub mod container_contents {
+    use std::collections::HashMap;
+    use std::sync::{Arc, OnceLock, RwLock};
+
+    use super::ItemStack;
+
+    /// Most slots a container component holds.
+    pub const MAX_SLOTS: usize = 256;
+
+    type Slots = Arc<[Option<ItemStack>]>;
+
+    #[derive(Default)]
+    struct Store {
+        ids: HashMap<Slots, u32>,
+        values: Vec<Slots>,
+    }
+
+    fn store() -> &'static RwLock<Store> {
+        static STORE: OnceLock<RwLock<Store>> = OnceLock::new();
+        STORE.get_or_init(Default::default)
+    }
+
+    /// The id of these slots; 0 when all are empty. Trailing empty slots are dropped.
+    pub fn intern(slots: &[Option<ItemStack>]) -> u32 {
+        let len = slots
+            .iter()
+            .rposition(|s| s.is_some_and(|s| s.count > 0))
+            .map_or(0, |i| i + 1)
+            .min(MAX_SLOTS);
+        if len == 0 {
+            return 0;
+        }
+        let slots: Slots = slots[..len]
+            .iter()
+            .map(|s| s.filter(|s| s.count > 0))
+            .collect();
+        let mut store = store().write().unwrap_or_else(|e| e.into_inner());
+        if let Some(&id) = store.ids.get(&slots) {
+            return id;
+        }
+        store.values.push(slots.clone());
+        let id = store.values.len() as u32;
+        store.ids.insert(slots, id);
+        id
+    }
+
+    /// The slots of an id; empty for 0 or an unknown id.
+    pub fn get(id: u32) -> Slots {
+        let store = store().read().unwrap_or_else(|e| e.into_inner());
+        id.checked_sub(1)
+            .and_then(|i| store.values.get(i as usize).cloned())
+            .unwrap_or_else(|| Arc::from([]))
+    }
 }
 
 fn component(name: &str) -> i32 {
@@ -580,32 +641,24 @@ fn component(name: &str) -> i32 {
         .expect("required item component missing from generated data") as i32
 }
 
-impl Decode for ItemStack {
-    fn decode(r: &mut Reader<'_>) -> Result<Self> {
-        let count = r.var_int()?;
-        if count <= 0 {
-            return Ok(Self::EMPTY);
-        }
-        let mut stack = Self {
-            item: r.var_int()?,
-            count,
-            ..Self::EMPTY
-        };
+impl ItemStack {
+    /// Reads a component patch. Contents may only be nested one level deep.
+    fn decode_patch(&mut self, r: &mut Reader<'_>, nested: bool) -> Result<()> {
         let added = r.var_int()?;
-        if !(0..=2).contains(&added) || r.var_int()? != 0 {
+        if !(0..=3).contains(&added) || r.var_int()? != 0 {
             return Err(ProtocolError::InvalidValue("item component patch"));
         }
         for _ in 0..added {
             let id = r.var_int()?;
             if id == component("minecraft:damage") {
-                stack.damage = u32::try_from(r.var_int()?)
+                self.damage = u32::try_from(r.var_int()?)
                     .map_err(|_| ProtocolError::InvalidValue("negative item damage"))?;
             } else if id == component("minecraft:enchantments") {
                 let n = r.var_int()?;
                 if !(0..=8).contains(&n) {
                     return Err(ProtocolError::InvalidValue("enchantment count"));
                 }
-                for entry in &mut stack.enchantments[..n as usize] {
+                for entry in &mut self.enchantments[..n as usize] {
                     *entry = (
                         u8::try_from(r.var_int()?)
                             .map_err(|_| ProtocolError::InvalidValue("enchantment id"))?,
@@ -613,24 +666,44 @@ impl Decode for ItemStack {
                             .map_err(|_| ProtocolError::InvalidValue("enchantment level"))?,
                     );
                 }
+            } else if id == component("minecraft:container") && !nested {
+                let n = usize::try_from(r.var_int()?)
+                    .ok()
+                    .filter(|n| *n <= container_contents::MAX_SLOTS)
+                    .ok_or(ProtocolError::InvalidValue("container size"))?;
+                let mut slots = Vec::with_capacity(n);
+                for _ in 0..n {
+                    slots.push(if bool::decode(r)? {
+                        // An item stack template: item, count, components.
+                        let mut stack = Self {
+                            item: r.var_int()?,
+                            count: r.var_int()?,
+                            ..Self::EMPTY
+                        };
+                        if !(1..=99).contains(&stack.count) {
+                            return Err(ProtocolError::InvalidValue("container item count"));
+                        }
+                        stack.decode_patch(r, true)?;
+                        Some(stack)
+                    } else {
+                        None
+                    });
+                }
+                self.contents = container_contents::intern(&slots);
             } else {
                 return Err(ProtocolError::InvalidValue("unsupported item component"));
             }
         }
-        Ok(stack)
+        Ok(())
     }
-}
 
-impl Encode for ItemStack {
-    fn encode(&self, out: &mut Vec<u8>) {
-        if self.count <= 0 {
-            write_var_int(out, 0);
-            return;
-        }
-        write_var_int(out, self.count);
-        write_var_int(out, self.item);
+    fn encode_patch(&self, out: &mut Vec<u8>) {
         let n = self.enchantments.iter().filter(|e| e.1 != 0).count();
-        write_var_int(out, i32::from(self.damage != 0) + i32::from(n != 0));
+        let contents = container_contents::get(self.contents);
+        write_var_int(
+            out,
+            i32::from(self.damage != 0) + i32::from(n != 0) + i32::from(!contents.is_empty()),
+        );
         write_var_int(out, 0);
         if self.damage != 0 {
             write_var_int(out, component("minecraft:damage"));
@@ -644,6 +717,49 @@ impl Encode for ItemStack {
                 write_var_int(out, i32::from(level));
             }
         }
+        if !contents.is_empty() {
+            write_var_int(out, component("minecraft:container"));
+            write_var_int(out, contents.len() as i32);
+            for slot in contents.iter() {
+                match slot {
+                    Some(stack) => {
+                        true.encode(out);
+                        write_var_int(out, stack.item);
+                        write_var_int(out, stack.count);
+                        stack.encode_patch(out);
+                    }
+                    None => false.encode(out),
+                }
+            }
+        }
+    }
+}
+
+impl Decode for ItemStack {
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        let count = r.var_int()?;
+        if count <= 0 {
+            return Ok(Self::EMPTY);
+        }
+        let mut stack = Self {
+            item: r.var_int()?,
+            count,
+            ..Self::EMPTY
+        };
+        stack.decode_patch(r, false)?;
+        Ok(stack)
+    }
+}
+
+impl Encode for ItemStack {
+    fn encode(&self, out: &mut Vec<u8>) {
+        if self.count <= 0 {
+            write_var_int(out, 0);
+            return;
+        }
+        write_var_int(out, self.count);
+        write_var_int(out, self.item);
+        self.encode_patch(out);
     }
 }
 

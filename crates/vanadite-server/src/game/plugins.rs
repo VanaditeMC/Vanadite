@@ -360,6 +360,17 @@ impl Game {
             self.broadcast_block(pos, new);
             positions.push(pos);
         }
+        let shulker = |s: vanadite_data::BlockState| s.block().name.ends_with("shulker_box");
+        if change.drops.is_none() && shulker(change.old) && !shulker(change.new) {
+            // Creative breaking keeps a filled box as an item (`ShulkerBoxBlock::playerWillDestroy`).
+            let contents = self.take_shulker_contents(change.pos);
+            if contents != 0
+                && let Some(mut item) = super::player::item_id(change.old.block().name)
+            {
+                item.contents = contents;
+                self.drop_at_block(change.pos, item, 1);
+            }
+        }
         if let Some(tool) = change.drops {
             if let Some(player) = self
                 .players
@@ -382,6 +393,11 @@ impl Game {
             }
         }
         self.after_block_changes(&positions);
+        if let Some(item) = change.placed
+            && shulker(change.new)
+        {
+            self.fill_placed_shulker(change.pos, item);
+        }
     }
 
     /// Spawns the items a broken block drops. Blocks that need a tool drop nothing without one.
@@ -416,9 +432,18 @@ impl Game {
                 );
             }
         }
+        // Shulker boxes keep their contents (`copy_components` in their loot table).
+        let contents = if block.ends_with("shulker_box") {
+            self.take_shulker_contents(pos)
+        } else {
+            0
+        };
         let ctx = super::loot::LootContext { block: state, tool };
         for (item, count) in super::loot::block_drops(&ctx, &mut self.rng) {
-            if let Some(id) = super::player::item_id(&item) {
+            if let Some(mut id) = super::player::item_id(&item) {
+                if item.ends_with("shulker_box") {
+                    id.contents = contents;
+                }
                 self.drop_at_block(pos, id, count);
             }
         }

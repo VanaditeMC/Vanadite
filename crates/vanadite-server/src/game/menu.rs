@@ -1260,6 +1260,44 @@ impl Game {
         }
     }
 
+    /// Removes the contents of a broken shulker box so they travel with its item instead of
+    /// spilling (`copy_components` of the loot table); returns their id, 0 when empty.
+    pub(super) fn take_shulker_contents(&mut self, pos: BlockPos) -> u32 {
+        let saved = self
+            .world
+            .block_entity(pos)
+            .filter(|e| e.kind == "minecraft:shulker_box")
+            .map(|e| Container::from_entity(&e, 27));
+        let Some(container) = self.containers.remove(&pos).or(saved) else {
+            return 0;
+        };
+        self.world.set_block_entity(pos, None);
+        let slots: Vec<_> = container
+            .slots
+            .iter()
+            .take(27)
+            .map(|s| s.map(|(item, count)| item.stack(count)))
+            .collect();
+        vanadite_packets::play::container_contents::intern(&slots)
+    }
+
+    /// Fills a just placed shulker box with the contents its item carried.
+    pub(super) fn fill_placed_shulker(&mut self, pos: BlockPos, item: Item) {
+        if item.contents == 0 {
+            return;
+        }
+        let slots = vanadite_packets::play::container_contents::get(item.contents);
+        let mut container = Container {
+            slots: vec![None; 27],
+            ..Container::default()
+        };
+        for (slot, stack) in container.slots.iter_mut().zip(slots.iter()) {
+            *slot = stack.and_then(|s| Some((Item::from_stack(s)?, s.count)));
+        }
+        self.containers.insert(pos, container);
+        self.store_container(pos);
+    }
+
     /// Writes a container back into its chunk so it is saved with the world.
     pub(super) fn store_container(&mut self, pos: BlockPos) {
         let Some(c) = self.containers.get(&pos) else {

@@ -91,6 +91,8 @@ pub struct PlayerBlock {
     pub drops: Option<Option<Item>>,
     /// The inventory change associated with placing this block, for plugin vetoes.
     pub spent: Option<(usize, Item)>,
+    /// The item a block was placed with, in every game mode.
+    pub placed: Option<Item>,
 }
 
 #[derive(Debug)]
@@ -1065,6 +1067,7 @@ impl Player {
                     new: blocks::remains(old),
                     also,
                     spent: None,
+                    placed: None,
                     drops: survival
                         .then(|| self.inventory[self.hand_slot(0)].map(|(item, _)| item)),
                 });
@@ -1271,6 +1274,7 @@ impl Player {
             also: applied[1..].to_vec(),
             drops: None,
             spent: (self.game_mode == GameMode::Survival).then_some((slot, item)),
+            placed: Some(item),
         });
         if self.game_mode == GameMode::Survival {
             self.take_from_slot(slot, 1);

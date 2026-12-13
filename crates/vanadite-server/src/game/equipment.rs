@@ -2,13 +2,15 @@
 //! Only the wire representation uses numeric component and enchantment registry ids.
 use super::player::{Player, item_id, item_name};
 use crate::config::GameMode;
-use vanadite_packets::play::ItemStack;
+use vanadite_packets::play::{ItemStack, container_contents};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Item {
     pub id: i32,
     pub damage: u32,
     enchantments: [(u8, u8); 8],
+    /// Contents of a shulker box item (`container_contents` id, 0 = none).
+    pub contents: u32,
 }
 
 fn enchantments() -> &'static [&'static str] {
@@ -32,6 +34,7 @@ impl Item {
             count,
             damage: self.damage,
             enchantments: self.enchantments,
+            contents: self.contents,
         }
     }
 
@@ -47,6 +50,23 @@ impl Item {
             if lvl > 0 {
                 item.enchant(enchantments().get(id as usize)?, lvl)?;
             }
+        }
+        if stack.contents != 0 {
+            // Only shulker boxes carry contents, and never another shulker box.
+            let slots = container_contents::get(stack.contents);
+            let valid = is_shulker_box(item)
+                && slots.len() <= 27
+                && slots.iter().flatten().all(|s| {
+                    Self::from_stack(*s).is_some_and(|inner| {
+                        !is_shulker_box(inner)
+                            && vanadite_data::item_max_stack(s.item)
+                                .is_some_and(|max| s.count <= i32::from(max))
+                    })
+                });
+            if !valid {
+                return None;
+            }
+            item.contents = stack.contents;
         }
         Some(item)
     }
@@ -125,7 +145,7 @@ impl Item {
     /// Canonical item keys are shared between the VWF player and block entity codecs.
     pub fn saved_name(self) -> Option<String> {
         let mut name = item_name(self)?.to_owned();
-        if self.damage != 0 || self.enchantments[0].1 != 0 {
+        if self.damage != 0 || self.enchantments[0].1 != 0 || self.contents != 0 {
             let mut fields = Vec::new();
             if self.damage != 0 {
                 fields.push(format!("damage={}", self.damage));
@@ -134,6 +154,17 @@ impl Item {
                 if level > 0 {
                     fields.push(format!("{}={level}", enchantments().get(id as usize)?));
                 }
+            }
+            if self.contents != 0 {
+                // container={slot:name*count;...}; names never contain braces or semicolons.
+                let mut slots = Vec::new();
+                for (i, s) in container_contents::get(self.contents).iter().enumerate() {
+                    if let Some(s) = s {
+                        let inner = Self::from_stack(*s)?.saved_name()?;
+                        slots.push(format!("{i}:{inner}*{}", s.count));
+                    }
+                }
+                fields.push(format!("container={{{}}}", slots.join(";")));
             }
             name.push('[');
             name.push_str(&fields.join(","));
@@ -147,9 +178,24 @@ impl Item {
             return item_id(name);
         };
         let mut item = item_id(id)?;
-        for prop in props.strip_suffix(']')?.split(',') {
+        for prop in split_top_level(props.strip_suffix(']')?) {
             let (key, value) = prop.split_once('=')?;
-            if key == "damage" {
+            if key == "container" {
+                let mut slots = vec![None; 27];
+                for entry in value.strip_prefix('{')?.strip_suffix('}')?.split(';') {
+                    if entry.is_empty() {
+                        continue;
+                    }
+                    let (slot, rest) = entry.split_once(':')?;
+                    let (name, count) = rest.rsplit_once('*')?;
+                    let inner = Self::from_saved_name(name)?;
+                    *slots.get_mut(slot.parse::<usize>().ok()?)? =
+                        Some(inner.stack(count.parse().ok()?));
+                }
+                item.contents = container_contents::intern(&slots);
+                // Validates like a stack received from a client.
+                item = Self::from_stack(item.stack(1))?;
+            } else if key == "damage" {
                 item.damage = value.parse().ok()?;
                 if item.damage >= item.max_damage()? {
                     return None;
@@ -219,10 +265,64 @@ impl Player {
     }
 }
 
+pub(super) fn is_shulker_box(item: Item) -> bool {
+    item_name(item).is_some_and(|name| name.ends_with("shulker_box"))
+}
+
+/// Splits `a,b[c,d],e{f,g}` at the commas outside brackets and braces.
+fn split_top_level(text: &str) -> Vec<&str> {
+    let (mut parts, mut depth, mut start) = (Vec::new(), 0i32, 0);
+    for (i, c) in text.char_indices() {
+        match c {
+            '[' | '{' => depth += 1,
+            ']' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(&text[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&text[start..]);
+    parts
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use vanadite_protocol::{Decode, Encode, Reader};
+
+    #[test]
+    fn shulker_contents_survive_the_wire_and_saved_names() {
+        let mut sword = item_id("minecraft:iron_sword").expect("sword");
+        sword.damage = 3;
+        sword.enchant("minecraft:sharpness", 2).expect("sharpness");
+        let gems = item_id("minecraft:emerald").expect("emerald");
+        let mut slots = vec![None; 27];
+        slots[0] = Some(gems.stack(11));
+        slots[5] = Some(sword.stack(1));
+        let mut boxed = item_id("minecraft:red_shulker_box").expect("box");
+        boxed.contents = container_contents::intern(&slots);
+        assert_ne!(boxed.contents, 0);
+        let key = boxed.saved_name().expect("key");
+        assert!(key.contains("container={0:minecraft:emerald*11;5:minecraft:iron_sword["));
+        assert_eq!(Item::from_saved_name(&key), Some(boxed));
+
+        let mut raw = vec![];
+        boxed.stack(1).encode(&mut raw);
+        let decoded = ItemStack::decode(&mut Reader::new(&raw)).expect("stack");
+        assert_eq!(Item::from_stack(decoded), Some(boxed));
+
+        // No box inside a box, and no contents on other items.
+        let mut nested = vec![None; 27];
+        nested[0] = Some(boxed.stack(1));
+        let mut outer = item_id("minecraft:blue_shulker_box").expect("box");
+        outer.contents = container_contents::intern(&nested);
+        assert_eq!(Item::from_stack(outer.stack(1)), None);
+        let mut chest = item_id("minecraft:chest").expect("chest");
+        chest.contents = boxed.contents;
+        assert_eq!(Item::from_stack(chest.stack(1)), None);
+    }
 
     #[test]
     fn component_round_trip_and_stack_identity() {
